@@ -8,7 +8,9 @@
 1. **Lua 脚本插件方案（推荐，零编译成本）**：单文件脚本 [`lua/packet-evil.lua`](file:///home/project/wireshark_protobuf_plugin/lua/packet-evil.lua)，免编译，支持跨平台（Windows / Linux / macOS），支持 `Ctrl+Shift+L` 热重载，直接转交 Wireshark 内置 Protobuf 解析器。
 2. **C/C++ 二进制插件方案（高性能）**：基于 `evil/` + `libecho/`，利用 Google Protobuf 原生运行时反射，适合超大并发流量或需要私有加解密的场景。
 
-兼容 **Wireshark 2.6 / 3.x / 4.x**（支持 Linux 与 Windows）。
+**Lua 插件**面向 **Wireshark 2.6 / 3.x / 4.x**（Linux / Windows / macOS）。
+**C/C++ 插件**在 **Wireshark 3.6 与 4.x** 上构建并测试。
+2.6 仍被 Lua 实现接受，但 CI 不会跑 2.6，C 插件也不针对 2.6 头文件构建（见[兼容性](#兼容性)）。
 
 ---
 
@@ -37,8 +39,9 @@ TCP 应用层数据包结构：
 ```
 wireshark_protobuf_plugin/
 ├── lua/                    Lua 脚本解析器插件（推荐，免编译）
-│   ├── packet-evil.lua     单文件 Lua 解析器（支持 TCP 粘包重组与 Protobuf 转发）
-│   └── test_pdu_framing.lua  纯 Lua 组帧回归测试（无需 Wireshark）
+│   ├── packet-evil.lua       单文件 Lua 解析器（支持 TCP 粘包重组与 Protobuf 转发）
+│   ├── test_pdu_framing.lua  纯 Lua 组帧回归测试（无需 Wireshark）
+│   └── test_config.lua       纯 Lua config.xml 解析 / 热重载测试
 ├── evil/                   C 语言 Wireshark 插件动态库源码
 │   ├── packet-evil.c       核心解析逻辑（Dissector 实现）
 │   ├── evil_framing.h      PDU 长度策略（过小 / 过大 / 溢出）
@@ -58,9 +61,13 @@ wireshark_protobuf_plugin/
 │       ├── test.cpp        单元测试用例
 │       ├── test.proto      测试协议
 │       └── config.xml      测试配置
+├── test/                   CI / 本地测试共用脚本
+│   ├── make_test_pcap.py   构造测试 pcap（正常路径 + 未知 packet-id）
+│   ├── compare_lua_cpp.py  同一 pcap 上的 Lua / C++ 对比
+│   └── run_linux_ci.sh     Linux CI 入口
 ├── .github/workflows/
-│   └── ci.yml              GitHub Actions CI 流水线（单元测试 + C++ E2E + Lua E2E）
-├── config.xml              运行时示例配置文件
+│   └── ci.yml              GitHub Actions CI 流水线（见下文）
+├── evil/config.xml         运行时示例配置（复制到插件目录）
 ├── README.md               英文主文档
 └── README_zh.md            中文说明文档
 ```
@@ -88,7 +95,7 @@ wireshark_protobuf_plugin/
 - CMake 3.16+
 - 支持 C++17 的编译器（GCC 9+ / Clang 10+ / MSVC 2019+）
 - Protobuf 3.5+ (支持 3.x / 4.x / 21+)
-- Wireshark 2.6 / 3.x / 4.x 开发头文件
+- Wireshark 3.6 / 4.x 开发头文件（CI 已覆盖；2.6 见[兼容性](#兼容性)）
 
 ### 步骤 1：编译辅助库 libecho
 ```bash
@@ -132,6 +139,39 @@ gcc -shared -fPIC -DPACKAGE="evil" -DVERSION="1.0.0" -DPLUGIN_VERSION="1.0.0" \
 </Msg>
 ```
 
+上述 `config.xml` 布局与以往版本兼容。
+
+### 首选项
+
+| 首选项 | Lua | C/C++ | 含义 |
+|--------|-----|-------|------|
+| 配置文件 / `config.xml` 路径 | `myname.config_path` | `myname.config_path` | 显式指定 `config.xml`。留空则搜索默认位置。 |
+| TCP 端口 | `myname.port`（默认 `12345`） | `myname.tcp.port`（默认 `0`） | Lua：端口仍为默认值时，可改用配置文件中的端口；一旦改过则以首选项为准。C++：`0` 表示使用 `config.xml` 中的端口。 |
+
+`tshark` 示例：
+
+```bash
+tshark -X lua_script:packet-evil.lua -o myname.config_path:/path/to/config.xml -o myname.port:12345 -r capture.pcap
+tshark -o myname.config_path:/path/to/config.xml -o myname.tcp.port:12345 -r capture.pcap
+```
+
+### 出错时在 Wireshark 里会看到什么
+
+配置和映射问题会直接出现在数据包树和 expert info 中，而不是只打印到 stderr：
+
+| 情况 | 字段 / expert | 级别 |
+|------|----------------|------|
+| 自动搜索找不到 `config.xml` | `myname.config_status`、`myname.config_error` | 警告（Lua 仍使用内置默认映射） |
+| 显式路径不存在，或 XML 无法解析 | `myname.config_status`、`myname.config_error` | 错误（清空映射，packet-id 显示为 `unknown`） |
+| 指定的 `.proto` 无法加载 | `myname.config_status`、`myname.config_error` | Lua 为警告（找不到文件）；C++ 为错误（导入失败，无法解码消息体） |
+| packet-id 没有映射 | Packet Name 为 `unknown`，`myname.unknown_id` | 警告（仅在映射表确实加载成功时） |
+| 非法 / 溢出的长度字段 | `myname.invalid_length` | 错误 |
+| 截断的 PDU | `myname.truncated` | 警告 |
+
+C/C++ 插件在 `ini_msg()` 失败时仍会把同样的错误打到 stderr，方便脚本采集 `tshark` 控制台输出。
+
+使用 `Ctrl + Shift + L` 热重载 Lua（或修改首选项）会重新读取配置。成功重载后**只保留当前文件中的 `<MsgId>`**；显式路径失败或解析失败时，不会继续使用上一份映射。
+
 ---
 
 ## Wireshark 过滤语法示例
@@ -140,15 +180,54 @@ gcc -shared -fPIC -DPACKAGE="evil" -DVERSION="1.0.0" -DPLUGIN_VERSION="1.0.0" \
 - 按消息 ID 过滤：`myname.packetid == 1001`
 - 按消息名称过滤：`myname.packetname == "testpkg.LoginRequest"`
 - 检索 Protobuf 字段内容（C++ 插件）：`myname.body contains "alice"`
+- 查看配置问题：`myname.config_status` 或 expert `myname.config_error`
+- 未知 packet-id：`myname.unknown_id`
+
+### Lua 与 C++ 输出差异
+
+两套实现使用相同的过滤名（`myname`）和相同的头部字段（`myname.datasize`、`myname.packetid`、`myname.packetname`）。CI 会在**同一份 pcap** 上对比它们（正常路径、未知 packet-id、以及一份故意写坏的 `config.xml`）。以下展示差异是**预期且被断言**的：
+
+- C++ 插件通过 libecho 把消息体解码为 `myname.body`（TextFormat）。Lua 插件没有 `myname.body` 字段，在消息类型已知时把载荷交给 Wireshark 内置 Protobuf 解析器（`protobuf.*` 字段）。
+- Lua 协议的长名称是 `MyName Protocol (Lua)`，C++ 的长名称是 `MyName Protocol`。
+
+不要同时加载两套插件，它们会争用 `myname`。
+
+---
+
+## 兼容性
+
+| 组件 | Wireshark 2.6 | Wireshark 3.x | Wireshark 4.x |
+|------|---------------|---------------|---------------|
+| Lua 插件 | 支持（对 `reported_len` / expert API 有兼容处理）。CI 不跑 2.6。 | 支持。**CI 覆盖 3.6。** | 支持。**CI 覆盖当前 Ubuntu 上的 4.x。** |
+| C/C++ 插件 | 不构建、不测试。当前使用的插件 ABI / 头文件对应 3.6+（`plugin_want_major` / `plugin_want_minor`）。 | **CI 覆盖 Ubuntu 22.04 的 3.6。** | **CI 覆盖当前 Ubuntu 上的 4.x。** |
+
+Wireshark 2.6 无法在 GitHub Actions 上稳定测试：最后一批自带该版本的发行版镜像（Ubuntu 18.04 / Debian 10）已退役，再加一个尽力而为的 EOL 容器也难以维护。若仍需在 2.6 上使用，请选用 Lua 插件，或自行针对 2.6 头文件构建 C 插件。
+
+C 插件入口（`evil/plugin.c`）仅在存在 `WS_PLUGIN_DESC_DISSECTOR` 时导出 `plugin_describe()`（Wireshark 4.x）；并且仅在编译器能找到 `<wireshark.h>` 时才包含它（3.6 没有该头文件）。
 
 ---
 
 ## 持续集成流水线 (CI)
 
-仓库集成了 GitHub Actions 自动化流水线（[`.github/workflows/ci.yml`](file:///home/project/wireshark_protobuf_plugin/.github/workflows/ci.yml)），在每次提交时执行：
-1. **`libecho` 跨平台单元测试**（Linux / Windows 矩阵通过 `CTest` 执行）。
-2. **C++ 插件端到端验证**：编译 `evil.so` 并加载至 Wireshark/tshark，使用 Python 构造真实 TCP 数据包 pcap 进行解析过滤校验。
-3. **Lua 插件端到端验证**：使用 `tshark -X lua_script:...` 直接加载 `packet-evil.lua`，并对生成的 pcap 报文进行端到端抓包校验。
+GitHub Actions（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）会执行：
+
+| 任务 | 环境 | 内容 |
+|------|------|------|
+| Build & Test (Ubuntu / Wireshark 4.x) | `ubuntu-latest`，发行版 `wireshark-dev` / `tshark` | Lua 单测、libecho CTest、C++ 插件 E2E、Lua E2E、同一 pcap 的 Lua / C++ 对比 |
+| Build & Test (Ubuntu 22.04 / Wireshark 3.6) | `ubuntu:22.04` 容器（Wireshark **3.6.2**） | 与上面相同的 Linux 脚本 |
+| Build & Test (Windows) | `windows-latest` | 仅 libecho 单元测试（无 tshark E2E） |
+
+本地在安装 Lua、CMake、Protobuf，以及（可选）Wireshark 后可运行：
+
+```bash
+lua lua/test_pdu_framing.lua
+lua lua/test_config.lua
+cmake -S libecho -B libecho/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
+cmake --build libecho/build
+ctest --test-dir libecho/build --output-on-failure
+# 完整 Linux 套件，含 tshark E2E（需要 wireshark-dev 与 tshark）：
+bash test/run_linux_ci.sh
+```
 
 ---
 

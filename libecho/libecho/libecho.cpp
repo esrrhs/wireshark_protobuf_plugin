@@ -56,6 +56,38 @@ MyLog(const char *file, const char *func, int line, const char *fmt, ...)
 #define MYLOG(...) MyLog(__FILE__, __func__, __LINE__, __VA_ARGS__)
 
 /* -----------------------------------------------------------------------
+ * Import error collector – surfaces .proto failures beyond stderr
+ * --------------------------------------------------------------------- */
+class EchoErrorCollector : public MultiFileErrorCollector
+{
+public:
+    std::string text;
+
+    void AddError(const std::string &filename, int line, int column,
+                  const std::string &message) override
+    {
+        if (!text.empty())
+            text += "; ";
+        text += filename;
+        text += ":";
+        text += std::to_string(line);
+        text += ":";
+        text += std::to_string(column);
+        text += ": ";
+        text += message;
+    }
+
+    void AddWarning(const std::string &filename, int line, int column,
+                    const std::string &message) override
+    {
+        (void)filename;
+        (void)line;
+        (void)column;
+        (void)message;
+    }
+};
+
+/* -----------------------------------------------------------------------
  * Global state
  * --------------------------------------------------------------------- */
 static CMsgLoader                    g_config;
@@ -64,6 +96,13 @@ static std::string                   g_result;   // scratch buffer for C API
 static DiskSourceTree               *g_sourceTree = nullptr;
 static Importer                     *g_importer  = nullptr;
 static DynamicMessageFactory        *g_factory   = nullptr;
+static EchoErrorCollector           *g_errors    = nullptr;
+
+static std::string g_pref_cfg_path;
+static int         g_cfg_status = ECHO_CFG_NOT_FOUND;
+static std::string g_cfg_status_text = "not initialized";
+static std::string g_cfg_path_used;
+static std::string g_proto_filename;
 
 static bool try_load_file(const std::string &path)
 {
@@ -75,42 +114,126 @@ static bool try_load_file(const std::string &path)
     return false;
 }
 
+static std::string dirname_of(const std::string &path)
+{
+    const auto slash = path.find_last_of("/\\");
+    if (slash == std::string::npos)
+        return "./";
+    return path.substr(0, slash + 1);
+}
+
+static void set_status(int status, const std::string &text)
+{
+    g_cfg_status = status;
+    g_cfg_status_text = text;
+    MYLOG("config status=%d %s", status, text.c_str());
+    std::cerr << "[libecho] " << text << std::endl;
+}
+
+static void reset_runtime()
+{
+    g_msgMap.clear();
+    g_config = CMsgLoader();
+    delete g_factory;     g_factory     = nullptr;
+    delete g_importer;    g_importer    = nullptr;
+    delete g_sourceTree;  g_sourceTree  = nullptr;
+    delete g_errors;      g_errors      = nullptr;
+    g_cfg_status = ECHO_CFG_NOT_FOUND;
+    g_cfg_status_text = "not initialized";
+    g_cfg_path_used.clear();
+    g_proto_filename.clear();
+}
+
+/* -----------------------------------------------------------------------
+ * C API: set_config_path / status getters
+ * --------------------------------------------------------------------- */
+extern "C" void set_config_path(const char *path)
+{
+    if (path && path[0] != '\0')
+        g_pref_cfg_path = path;
+    else
+        g_pref_cfg_path.clear();
+}
+
+extern "C" int get_config_status(void)
+{
+    return g_cfg_status;
+}
+
+extern "C" const char *get_config_status_text(void)
+{
+    return g_cfg_status_text.c_str();
+}
+
+extern "C" const char *get_config_path_used(void)
+{
+    return g_cfg_path_used.c_str();
+}
+
+extern "C" const char *get_proto_filename(void)
+{
+    return g_proto_filename.c_str();
+}
+
 /* -----------------------------------------------------------------------
  * C API: ini_msg
  *   Reads config.xml, imports the .proto file, builds the descriptor map.
+ *   Safe to call again (preference change / reload): previous state is
+ *   discarded first so a failed reload cannot leave a stale mapping.
  * --------------------------------------------------------------------- */
 extern "C" void ini_msg()
 {
-    std::string cfg_path = "config.xml";
+    reset_runtime();
+
+    std::string cfg_path;
     std::string proto_dir = "./";
 
-    // MSVC multi-config builds place the binary under Release/Debug; also
-    // allow parent dirs so ctest / manual runs from the build root still work.
-    const std::vector<std::string> search_dirs = {
-        "./", "Release/", "Debug/", "../", "../Release/", "../Debug/"
-    };
-    for (const auto &dir : search_dirs) {
-        if (try_load_file(dir + "config.xml")) {
-            cfg_path = dir + "config.xml";
-            proto_dir = dir;
-            break;
+    if (!g_pref_cfg_path.empty()) {
+        cfg_path = g_pref_cfg_path;
+        g_cfg_path_used = cfg_path;
+        if (!try_load_file(cfg_path)) {
+            set_status(ECHO_CFG_NOT_FOUND, "config file not found: " + cfg_path);
+            return;
         }
+        proto_dir = dirname_of(cfg_path);
+    } else {
+        const std::vector<std::string> search_dirs = {
+            "./", "Release/", "Debug/", "../", "../Release/", "../Debug/"
+        };
+        bool found = false;
+        for (const auto &dir : search_dirs) {
+            if (try_load_file(dir + "config.xml")) {
+                cfg_path = dir + "config.xml";
+                proto_dir = dir;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            g_cfg_path_used = "config.xml";
+            set_status(ECHO_CFG_NOT_FOUND,
+                       "config.xml not found (searched ./, Release/, Debug/, ../, ...)");
+            return;
+        }
+        g_cfg_path_used = cfg_path;
     }
 
     if (!g_config.LoadCfg(cfg_path)) {
-        MYLOG("LoadCfg(%s) failed – aborting", cfg_path.c_str());
-        std::cerr << "[libecho] LoadCfg(" << cfg_path << ") failed" << std::endl;
+        set_status(ECHO_CFG_PARSE_FAILED, "failed to parse " + cfg_path);
         return;
     }
 
     const std::string &protoname = g_config.GetMsg().m_STConfig.m_strproto;
+    g_proto_filename = protoname;
     MYLOG("proto file: %s in dir: %s", protoname.c_str(), proto_dir.c_str());
 
-    delete g_factory;     g_factory     = nullptr;
-    delete g_importer;    g_importer    = nullptr;
-    delete g_sourceTree;  g_sourceTree  = nullptr;
+    if (protoname.empty()) {
+        set_status(ECHO_CFG_PROTO_IMPORT_FAILED,
+                   "no proto= attribute in " + cfg_path);
+        return;
+    }
 
-    g_sourceTree   = new DiskSourceTree();
+    g_sourceTree = new DiskSourceTree();
     g_sourceTree->MapPath("", "./");
     if (proto_dir != "./") {
         g_sourceTree->MapPath("", proto_dir);
@@ -119,17 +242,20 @@ extern "C" void ini_msg()
     g_sourceTree->MapPath("", "Debug/");
     g_sourceTree->MapPath("", "../");
 
-    g_importer     = new Importer(g_sourceTree, nullptr);
-    g_factory      = new DynamicMessageFactory();
+    g_errors   = new EchoErrorCollector();
+    g_importer = new Importer(g_sourceTree, g_errors);
+    g_factory  = new DynamicMessageFactory();
 
     const FileDescriptor *fd = g_importer->Import(protoname);
     if (!fd) {
-        MYLOG("Failed to import %s", protoname.c_str());
-        std::cerr << "[libecho] Failed to import proto: " << protoname << std::endl;
+        std::string msg = "failed to import proto '" + protoname + "'";
+        if (g_errors && !g_errors->text.empty()) {
+            msg += ": " + g_errors->text;
+        }
+        set_status(ECHO_CFG_PROTO_IMPORT_FAILED, msg);
         return;
     }
 
-    g_msgMap.clear();
     const auto &msgs = g_config.GetMsg().m_vecSTMsgId;
     for (const auto &entry : msgs) {
         int         id   = entry.m_iid;
@@ -153,7 +279,11 @@ extern "C" void ini_msg()
         MYLOG("Registered id=%d name=%s", id, fname.c_str());
     }
 
-    MYLOG("ini_msg done, %zu messages registered", g_msgMap.size());
+    // Successful load: do not print to stderr (keeps tshark output clean).
+    g_cfg_status = ECHO_CFG_OK;
+    g_cfg_status_text = "ok";
+    MYLOG("ini_msg done, %zu messages registered from %s",
+          g_msgMap.size(), cfg_path.c_str());
 }
 
 /* -----------------------------------------------------------------------

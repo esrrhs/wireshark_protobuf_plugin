@@ -1,8 +1,11 @@
 /*
  * plugin.c  –  Wireshark plugin entry points
  *
- * Compatible with Wireshark 4.x plugin ABI (plugin_want_major/minor +
- * plugin_describe). Mirrors tools/make-plugin-reg.py output.
+ * Compatible with Wireshark 3.x and 4.x plugin ABIs:
+ *   - 3.6+ require plugin_version, plugin_want_major/minor, plugin_register
+ *   - 4.x also honors optional plugin_describe() (WS_PLUGIN_DESC_DISSECTOR)
+ *
+ * Mirrors tools/make-plugin-reg.py output, with a small describe() shim.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -13,8 +16,24 @@
 
 /* plugins are DLLs on Windows / shared objects on UN*X */
 #define WS_BUILD_DLL
-#include <ws_symbol_export.h>
-#include <wsutil/plugins.h>
+
+#ifdef __has_include
+#  if __has_include(<wireshark.h>)
+#    include <wireshark.h>
+#  endif
+#  if __has_include(<ws_symbol_export.h>)
+#    include <ws_symbol_export.h>
+#  elif __has_include("ws_symbol_export.h")
+#    include "ws_symbol_export.h"
+#  endif
+#  if __has_include(<wsutil/plugins.h>)
+#    include <wsutil/plugins.h>
+#  endif
+#else
+#  include <ws_symbol_export.h>
+#endif
+
+#include <stdint.h>
 #include <epan/proto.h>
 
 #include "moduleinfo.h"
@@ -35,6 +54,8 @@ extern void proto_register_evil(void);
 extern void proto_reg_handoff_evil(void);
 
 WS_DLL_PUBLIC void plugin_register(void);
+
+#ifdef WS_PLUGIN_DESC_DISSECTOR
 WS_DLL_PUBLIC uint32_t plugin_describe(void);
 
 uint32_t
@@ -42,6 +63,7 @@ plugin_describe(void)
 {
     return WS_PLUGIN_DESC_DISSECTOR;
 }
+#endif
 
 void
 plugin_register(void)

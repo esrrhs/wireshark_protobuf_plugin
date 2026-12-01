@@ -7,8 +7,10 @@
 --   1. TCP Desegmentation / Reassembly (handles fragmentation and sticky packets)
 --   2. Dissects 4-byte Data Size + 2-byte Packet ID header
 --   3. Delegates Protobuf payload to Wireshark built-in Protobuf dissector
---   4. Configurable TCP port and Packet ID -> Message mapping
---   5. Rejects invalid / overflowing length fields without unbounded reassembly
+--   4. Configurable TCP port, config.xml path, and Packet ID -> Message mapping
+--   5. Reloads config.xml on Lua script reload (Ctrl+Shift+L)
+--   6. Rejects invalid / overflowing length fields without unbounded reassembly
+--   7. Expert infos for invalid length, truncation, unknown IDs, and config errors
 --
 -- SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -68,68 +70,318 @@ evil_framing = {
 }
 -- END EVIL_FRAMING
 
-local evil_proto = Proto("myname", "MyName Protocol (Lua)")
+-- BEGIN EVIL_CONFIG
+-- Pure config.xml parsing and mapping-reload policy.
+-- The XML layout matches libecho/config.h (CMsgLoader): a <Msg> root,
+-- a <Config port="..." proto="..."> element, and <MsgId id="..." name="..."/>
+-- entries (attribute order is not significant).
+-- This block is extracted and unit-tested by lua/test_config.lua;
+-- it must not depend on any Wireshark API.
 
--- Header fields
-local f_datasize   = ProtoField.uint32("myname.datasize",   "Data Size",   base.DEC, nil, 0x0, "Size of the message data (packet-id + body)")
-local f_packetid   = ProtoField.uint16("myname.packetid",   "Packet ID",   base.DEC, nil, 0x0, "Numeric identifier of the message type")
-local f_packetname = ProtoField.string("myname.packetname", "Packet Name", base.ASCII)
-
-evil_proto.fields = { f_datasize, f_packetid, f_packetname }
-
--- Preferences
-local default_port = 12345
-evil_proto.prefs.port = Pref.uint("TCP Port", default_port, "TCP port to dissect")
-
--- Default message mapping (id -> full protobuf message type name)
--- Wireshark built-in Protobuf dissector looks up message in its proto search path
-local msg_map = {
+local EVIL_DEFAULT_MSGS = {
     [1]    = "ntesgame.MsgName1",
     [2]    = "ntesgame.MsgName2",
     [1001] = "testpkg.LoginRequest",
     [1002] = "testpkg.LoginResponse"
 }
 
--- Simple XML config loader for config.xml if present in working directory or plugins directory
-local function try_load_config()
-    local search_paths = {
-        "config.xml",
-        PERSISTENT_DIR .. "/plugins/config.xml",
-        USER_DIR .. "/plugins/config.xml"
+local function evil_parse_config_xml(content)
+    if type(content) ~= "string" or not content:match("%S") then
+        return { ok = false, status = "parse_failed", error = "empty config" }
+    end
+    -- Strip a UTF-8 BOM if present
+    if content:sub(1, 3) == "\239\187\191" then
+        content = content:sub(4)
+    end
+    if not content:match("<Msg") then
+        return { ok = false, status = "parse_failed", error = "root <Msg> element not found" }
+    end
+
+    local cfg = {
+        ok     = true,
+        status = "ok",
+        port   = nil,
+        proto  = nil,
+        msgs   = {},
+        error  = nil,
     }
 
-    local content = nil
-    for _, path in ipairs(search_paths) do
-        local f = io.open(path, "r")
-        if f then
-            content = f:read("*all")
-            f:close()
-            break
+    local config_tag = content:match("<Config%s+([^>]+)/?>")
+    if config_tag then
+        local port_str = config_tag:match('port="([%d]+)"')
+        if port_str then
+            local p = tonumber(port_str)
+            if p and p > 0 then
+                cfg.port = p
+            end
+        end
+        local proto = config_tag:match('proto="([^"]*)"')
+        if proto and proto ~= "" then
+            cfg.proto = proto
         end
     end
 
-    if not content then return end
-
-    -- Extract port from <Config port="..."
-    local port_str = content:match('<Config%s+[^>]*port="([%d]+)"')
-    if port_str then
-        local p = tonumber(port_str)
-        if p and p > 0 then
-            evil_proto.prefs.port = p
+    for tag in content:gmatch("<MsgId%s+([^>]+)/?>") do
+        local id   = tonumber(tag:match('id="([%d]+)"'))
+        local name = tag:match('name="([^"]+)"')
+        if id and name and name ~= "" then
+            cfg.msgs[id] = name
         end
     end
 
-    -- Extract <MsgId id="..." name="..." />
-    for id_str, name_str in content:gmatch('<MsgId%s+[^>]*id="([%d]+)"%s+[^>]*name="([^"]+)"') do
-        local id = tonumber(id_str)
-        if id then
-            msg_map[id] = name_str
-        end
-    end
+    return cfg
 end
 
--- Attempt to parse config.xml on startup
-pcall(try_load_config)
+local function evil_copy_map(src)
+    local map = {}
+    if src then
+        for id, name in pairs(src) do
+            map[id] = name
+        end
+    end
+    return map
+end
+
+local function evil_builtin_defaults()
+    return evil_copy_map(EVIL_DEFAULT_MSGS)
+end
+
+-- Build the mapping used by the dissector from a parse result.
+--   ok            -> only the MsgId entries in the file (no stale defaults)
+--   not_found     -> built-in defaults (backward compatible auto-search miss)
+--   anything else -> empty map (explicit path miss or parse failure)
+local function evil_mappings_for(parsed, status)
+    if status == "not_found" then
+        return evil_builtin_defaults()
+    end
+    if parsed and parsed.ok then
+        return evil_copy_map(parsed.msgs)
+    end
+    return {}
+end
+
+evil_config = {
+    DEFAULT_MSGS  = EVIL_DEFAULT_MSGS,
+    parse         = evil_parse_config_xml,
+    defaults      = evil_builtin_defaults,
+    mappings_for  = evil_mappings_for,
+    copy_map      = evil_copy_map,
+}
+-- END EVIL_CONFIG
+
+local evil_proto = Proto("myname", "MyName Protocol (Lua)")
+
+-- Header fields
+local f_datasize      = ProtoField.uint32("myname.datasize",      "Data Size",     base.DEC, nil, 0x0, "Size of the message data (packet-id + body)")
+local f_packetid      = ProtoField.uint16("myname.packetid",      "Packet ID",     base.DEC, nil, 0x0, "Numeric identifier of the message type")
+local f_packetname    = ProtoField.string("myname.packetname",    "Packet Name",   base.ASCII)
+local f_config_status = ProtoField.string("myname.config_status", "Config Status", base.ASCII)
+
+evil_proto.fields = { f_datasize, f_packetid, f_packetname, f_config_status }
+
+-- Preferences
+local default_port = 12345
+evil_proto.prefs.port = Pref.uint("TCP Port", default_port, "TCP port to dissect. When this is still the default, a port from config.xml is used if present.")
+evil_proto.prefs.config_path = Pref.string("Config file", "", "Path to config.xml. Empty: search the working directory, this script's directory, and the Wireshark plugin directories.")
+
+-- Expert infos (ProtoExpert on 2.6+; older-style add_expert_info is the fallback)
+local ef_invalid_len, ef_truncated, ef_unknown_id, ef_config
+pcall(function()
+    if not (ProtoExpert and expert and expert.group and expert.severity) then
+        return
+    end
+    ef_invalid_len = ProtoExpert.new("myname.invalid_length", "Invalid data size",
+        expert.group.MALFORMED, expert.severity.ERROR)
+    ef_truncated = ProtoExpert.new("myname.truncated", "Truncated message",
+        expert.group.MALFORMED, expert.severity.WARN)
+    ef_unknown_id = ProtoExpert.new("myname.unknown_id", "Unknown packet ID",
+        expert.group.PROTOCOL, expert.severity.WARN)
+    ef_config = ProtoExpert.new("myname.config_error", "Configuration error",
+        expert.group.PROTOCOL, expert.severity.ERROR)
+    evil_proto.experts = { ef_invalid_len, ef_truncated, ef_unknown_id, ef_config }
+end)
+
+-- Runtime mapping and last-load status. Rebuilt on every evil_proto.init()
+-- so Ctrl+Shift+L (and preference changes) re-read config.xml.
+local msg_map = evil_config.defaults()
+local config_state = {
+    status        = "not_found",
+    error         = "config.xml not found; using built-in defaults",
+    path          = nil,
+    port          = nil,
+    proto         = nil,
+    proto_missing = false,
+}
+local last_config_port = nil
+
+local function file_exists(path)
+    if not path or path == "" then return false end
+    local f = io.open(path, "r")
+    if f then
+        f:close()
+        return true
+    end
+    return false
+end
+
+local function read_file(path)
+    local f, err = io.open(path, "r")
+    if not f then
+        return nil, err
+    end
+    local content = f:read("*a")
+    f:close()
+    return content
+end
+
+local function lua_script_dir()
+    local src = debug.getinfo(1, "S").source
+    if type(src) == "string" and src:sub(1, 1) == "@" then
+        local dir = src:sub(2):match("^(.*[/\\])")
+        if dir and dir ~= "" then
+            return dir
+        end
+    end
+    return nil
+end
+
+local function default_search_paths()
+    local paths = { "config.xml" }
+    local sdir = lua_script_dir()
+    if sdir then
+        paths[#paths + 1] = sdir .. "config.xml"
+    end
+    pcall(function()
+        if type(PERSISTENT_DIR) == "string" and PERSISTENT_DIR ~= "" then
+            paths[#paths + 1] = PERSISTENT_DIR .. "/plugins/config.xml"
+        end
+    end)
+    pcall(function()
+        if type(USER_DIR) == "string" and USER_DIR ~= "" then
+            paths[#paths + 1] = USER_DIR .. "/plugins/config.xml"
+        end
+    end)
+    return paths
+end
+
+local function resolve_proto_path(proto_name, config_path)
+    if not proto_name or proto_name == "" then
+        return nil
+    end
+    -- Absolute or already-qualified path
+    if file_exists(proto_name) then
+        return proto_name
+    end
+    local dirs = { "./" }
+    if config_path then
+        local dir = config_path:match("^(.*[/\\])")
+        if dir then
+            dirs[#dirs + 1] = dir
+        end
+    end
+    local sdir = lua_script_dir()
+    if sdir then
+        dirs[#dirs + 1] = sdir
+    end
+    pcall(function()
+        if type(PERSISTENT_DIR) == "string" and PERSISTENT_DIR ~= "" then
+            dirs[#dirs + 1] = PERSISTENT_DIR .. "/plugins/"
+        end
+        if type(USER_DIR) == "string" and USER_DIR ~= "" then
+            dirs[#dirs + 1] = USER_DIR .. "/plugins/"
+        end
+    end)
+    for _, d in ipairs(dirs) do
+        local candidate = d .. proto_name
+        if file_exists(candidate) then
+            return candidate
+        end
+    end
+    return nil
+end
+
+local function load_config()
+    local pref_path = nil
+    pcall(function()
+        local p = evil_proto.prefs.config_path
+        if type(p) == "string" then
+            -- Trim whitespace
+            p = p:gsub("^%s+", ""):gsub("%s+$", "")
+            if p ~= "" then
+                pref_path = p
+            end
+        end
+    end)
+
+    local path, content
+    if pref_path then
+        path = pref_path
+        content = read_file(path)
+        if not content then
+            config_state = {
+                status        = "not_found_explicit",
+                error         = "config file not found: " .. path,
+                path          = path,
+                port          = nil,
+                proto         = nil,
+                proto_missing = false,
+            }
+            msg_map = evil_config.mappings_for(nil, config_state.status)
+            return
+        end
+    else
+        for _, candidate in ipairs(default_search_paths()) do
+            local data = read_file(candidate)
+            if data then
+                path = candidate
+                content = data
+                break
+            end
+        end
+        if not content then
+            config_state = {
+                status        = "not_found",
+                error         = "config.xml not found; using built-in defaults",
+                path          = nil,
+                port          = nil,
+                proto         = nil,
+                proto_missing = false,
+            }
+            msg_map = evil_config.mappings_for(nil, config_state.status)
+            return
+        end
+    end
+
+    local parsed = evil_config.parse(content)
+    if not parsed.ok then
+        config_state = {
+            status        = "parse_failed",
+            error         = "failed to parse " .. path .. ": " .. (parsed.error or "invalid XML"),
+            path          = path,
+            port          = nil,
+            proto         = nil,
+            proto_missing = false,
+        }
+        msg_map = evil_config.mappings_for(parsed, config_state.status)
+        return
+    end
+
+    msg_map = evil_config.mappings_for(parsed, "ok")
+
+    local proto_missing = false
+    if parsed.proto and not resolve_proto_path(parsed.proto, path) then
+        proto_missing = true
+    end
+
+    config_state = {
+        status        = proto_missing and "proto_missing" or "ok",
+        error         = proto_missing and ("protobuf definition not found: " .. parsed.proto) or nil,
+        path          = path,
+        port          = parsed.port,
+        proto         = parsed.proto,
+        proto_missing = proto_missing,
+    }
+end
 
 -- Get Wireshark built-in protobuf dissector
 local pb_dissector = Dissector.get("protobuf")
@@ -154,22 +406,57 @@ local function tvb_reported_len(tvb)
     return tvb:len()
 end
 
-local function add_malformed(ti, text)
-    ti:append_text(" [" .. text .. "]")
+local function expert_add(ti, ef, pi_group, pi_severity, text)
+    if not ti then return end
+    if ef and ti.add_proto_expert_info then
+        local ok = pcall(function()
+            ti:add_proto_expert_info(ef, text)
+        end)
+        if ok then return end
+    end
     if ti.add_expert_info then
         pcall(function()
-            ti:add_expert_info(PI_MALFORMED, PI_ERROR, text)
+            ti:add_expert_info(pi_group, pi_severity, text)
         end)
     end
 end
 
+local function add_malformed(ti, text)
+    ti:append_text(" [" .. text .. "]")
+    expert_add(ti, ef_invalid_len, PI_MALFORMED, PI_ERROR, text)
+end
+
 local function add_truncated(ti, text)
     ti:append_text(" [" .. text .. "]")
-    if ti.add_expert_info then
-        pcall(function()
-            ti:add_expert_info(PI_MALFORMED, PI_WARN, text)
-        end)
+    expert_add(ti, ef_truncated, PI_MALFORMED, PI_WARN, text)
+end
+
+local function mappings_ready()
+    return config_state.status == "ok"
+        or config_state.status == "proto_missing"
+        or config_state.status == "not_found"
+end
+
+local function attach_config_feedback(ti)
+    if not ti or config_state.status == "ok" then
+        return
     end
+    local text = config_state.error or config_state.status
+    local item = ti:add(f_config_status, text)
+    local severity = PI_WARN
+    if config_state.status == "not_found_explicit" or config_state.status == "parse_failed" then
+        severity = PI_ERROR
+    end
+    expert_add(item, ef_config, PI_PROTOCOL, severity, text)
+end
+
+local function add_packet_name(ti, tvb, offset, packid, msg_name)
+    local name_item = ti:add(f_packetname, tvb(offset, 2), msg_name)
+    if msg_name == "unknown" and mappings_ready() then
+        expert_add(name_item, ef_unknown_id, PI_PROTOCOL, PI_WARN,
+            string.format("Unknown packet ID %d (no mapping in config.xml)", packid))
+    end
+    return name_item
 end
 
 -- Snapshot / short-frame truncation: missing bytes will not arrive later.
@@ -179,15 +466,16 @@ local function show_truncated_pdu(tvb, pinfo, tree, offset, remaining)
     pinfo.cols.protocol = "myname"
     pinfo.cols.info = "Truncated PDU"
     local ti = tree:add(evil_proto, tvb(offset, remaining))
+    attach_config_feedback(ti)
     if remaining >= evil_framing.LEN_FIELD_SIZE then
         ti:add(f_datasize, tvb(offset, 4))
         if remaining >= FRAME_HDR_LEN then
             local packid = tvb(offset + 4, 2):uint()
             local msg_name = msg_map[packid] or "unknown"
             ti:add(f_packetid, tvb(offset + 4, 2))
-            ti:add(f_packetname, tvb(offset + 4, 2), msg_name)
+            add_packet_name(ti, tvb, offset + 4, packid, msg_name)
             local body_len = remaining - FRAME_HDR_LEN
-            if body_len > 0 and pb_dissector then
+            if body_len > 0 and pb_dissector and msg_name ~= "unknown" then
                 local pb_tvb = tvb(offset + FRAME_HDR_LEN, body_len):tvb()
                 pinfo.private["pb_msg_type"] = "message," .. msg_name
                 pcall(function()
@@ -217,13 +505,14 @@ local function dissect_message(tvb, pinfo, tree)
     pinfo.cols.info = string.format("PacketId=%d (%s)", packid, msg_name)
 
     local ti = tree:add(evil_proto, tvb(0, total_len))
+    attach_config_feedback(ti)
     ti:add(f_datasize, tvb(0, 4))
     ti:add(f_packetid, tvb(4, 2))
-    ti:add(f_packetname, tvb(4, 2), msg_name)
+    add_packet_name(ti, tvb, 4, packid, msg_name)
 
     -- Delegate Protobuf body to Wireshark built-in protobuf dissector
     local body_len = total_len - FRAME_HDR_LEN
-    if body_len > 0 and pb_dissector then
+    if body_len > 0 and pb_dissector and msg_name ~= "unknown" then
         local pb_tvb = tvb(FRAME_HDR_LEN, body_len):tvb()
         -- Wireshark 2.6+ / 3.x / 4.x passes message type via pinfo.private["pb_msg_type"]
         pinfo.private["pb_msg_type"] = "message," .. msg_name
@@ -264,6 +553,7 @@ function evil_proto.dissector(tvb, pinfo, tree)
             pinfo.cols.protocol = "myname"
             pinfo.cols.info = "Invalid data size " .. tostring(datasize)
             local ti = tree:add(evil_proto, tvb(offset, remaining))
+            attach_config_feedback(ti)
             ti:add(f_datasize, tvb(offset, 4))
             add_malformed(ti, decision.reason)
             return
@@ -299,10 +589,31 @@ local current_port = nil
 local tcp_table = DissectorTable.get("tcp.port")
 
 function evil_proto.init()
-    if current_port and current_port ~= evil_proto.prefs.port then
+    -- Re-read config.xml on every init: plugin load, preference apply,
+    -- and Lua reload (Ctrl+Shift+L).
+    load_config()
+
+    local pref_port = default_port
+    pcall(function()
+        pref_port = evil_proto.prefs.port
+    end)
+
+    local use_port = pref_port
+    if config_state.port then
+        -- If the user has not changed the port preference away from the
+        -- compiled default or the last value applied from config.xml,
+        -- honour the port in the file.  Do not write back to prefs, so a
+        -- later init() cannot clobber an explicit user override.
+        if pref_port == default_port or pref_port == last_config_port then
+            use_port = config_state.port
+        end
+        last_config_port = config_state.port
+    end
+
+    if current_port and current_port ~= use_port then
         tcp_table:remove(current_port, evil_proto)
     end
-    current_port = evil_proto.prefs.port
+    current_port = use_port
     if current_port and current_port > 0 then
         tcp_table:add(current_port, evil_proto)
     end

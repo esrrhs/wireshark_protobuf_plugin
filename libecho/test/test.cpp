@@ -1,4 +1,5 @@
 #include <iostream>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -139,6 +140,73 @@ void test_show_msg_robustness()
     std::cout << "[PASS] test_show_msg_robustness" << std::endl;
 }
 
+
+void test_config_errors()
+{
+    // Missing explicit path: status is visible and previous mappings are dropped.
+    set_config_path("definitely_missing_config_xyz.xml");
+    ini_msg();
+    TEST_CHECK(get_config_status() == ECHO_CFG_NOT_FOUND,
+               "Missing explicit config path must be ECHO_CFG_NOT_FOUND");
+    TEST_CHECK(std::string(get_config_status_text()).find("not found") != std::string::npos,
+               "Status text must mention 'not found'");
+    TEST_CHECK(std::string(get_config_path_used()).find("definitely_missing_config_xyz.xml") != std::string::npos,
+               "Status must record the path that was requested");
+    TEST_CHECK(std::string(get_msg_name(1001)) == "unknown",
+               "Mappings must be cleared after a failed reload");
+    TEST_CHECK(std::string(show_msg(1001, "", 0)) == "(not initialized)",
+               "show_msg must report not initialized after a failed reload");
+    std::cout << "[PASS] test_config_missing_explicit" << std::endl;
+
+    // Unreadable / invalid XML
+    {
+        FILE *fp = std::fopen("bad_config.xml", "w");
+        TEST_CHECK(fp != nullptr, "Must be able to write bad_config.xml");
+        std::fputs("this is not xml <<<", fp);
+        std::fclose(fp);
+    }
+    set_config_path("bad_config.xml");
+    ini_msg();
+    TEST_CHECK(get_config_status() == ECHO_CFG_PARSE_FAILED,
+               "Invalid XML must be ECHO_CFG_PARSE_FAILED");
+    TEST_CHECK(std::string(get_config_status_text()).find("failed to parse") != std::string::npos,
+               "Parse-failure status text must mention 'failed to parse'");
+    std::cout << "[PASS] test_config_parse_failed" << std::endl;
+
+    // Valid XML that points at a missing .proto
+    {
+        FILE *fp = std::fopen("noproto_config.xml", "w");
+        TEST_CHECK(fp != nullptr, "Must be able to write noproto_config.xml");
+        std::fputs(
+            "<Msg>\n"
+            "    <Config port=\"12345\" proto=\"no_such_file.proto\""
+            " clientregid=\"1\" serverregid=\"101\" regkey=\"aaa\" key=\"bbb\"/>\n"
+            "</Msg>\n",
+            fp);
+        std::fclose(fp);
+    }
+    set_config_path("noproto_config.xml");
+    ini_msg();
+    TEST_CHECK(get_config_status() == ECHO_CFG_PROTO_IMPORT_FAILED,
+               "Missing proto must be ECHO_CFG_PROTO_IMPORT_FAILED");
+    TEST_CHECK(std::string(get_config_status_text()).find("no_such_file.proto") != std::string::npos,
+               "Proto-import status text must name the missing file");
+    TEST_CHECK(std::string(get_msg_name(1001)) == "unknown",
+               "Mappings must stay empty when proto import fails");
+    std::cout << "[PASS] test_config_proto_import_failed" << std::endl;
+
+    // Restore the default search (cwd config.xml / test.proto) so the
+    // process is back on a good configuration after the error cases.
+    set_config_path(nullptr);
+    ini_msg();
+    TEST_CHECK(get_config_status() == ECHO_CFG_OK,
+               "Default config.xml must load again after error cases");
+    TEST_CHECK(get_port() == 12345, "Port must be restored to 12345");
+    TEST_CHECK(std::string(get_msg_name(1001)) == "testpkg.LoginRequest",
+               "Mappings must be restored after a successful reload");
+    std::cout << "[PASS] test_config_reload_restores_good_config" << std::endl;
+}
+
 int main()
 {
     std::cout << "=== Running libecho Unit Tests ===" << std::endl;
@@ -148,6 +216,7 @@ int main()
     test_get_msg_name();
     test_show_msg();
     test_show_msg_robustness();
+    test_config_errors();
 
     std::cout << "=== All Unit Tests Passed! ===" << std::endl;
     return 0;

@@ -8,7 +8,7 @@ on:
 
 jobs:
   test-linux:
-    name: Build & Test (Ubuntu)
+    name: Build & Test (Ubuntu / Wireshark 4.x)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
@@ -17,143 +17,43 @@ jobs:
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake protobuf-compiler libprotobuf-dev libprotoc-dev wireshark-dev tshark python3
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
+            cmake protobuf-compiler libprotobuf-dev libprotoc-dev \
+            wireshark-dev tshark python3 lua5.4 pkg-config g++ gcc binutils
 
-      - name: Build libecho & Run Tests (CTest)
+      - name: Lua tests, libecho, E2E, Lua vs C++ comparison
+        run: bash test/run_linux_ci.sh
+
+  # Wireshark 3.6 is the oldest release that can be tested reliably on
+  # GitHub Actions: it is the distro package on Ubuntu 22.04.  The job
+  # uses a 22.04 container so it keeps working after the ubuntu-22.04
+  # runner image is retired.  Wireshark 2.6 is not covered in CI (see
+  # the readme).
+  test-linux-ws36:
+    name: Build & Test (Ubuntu 22.04 / Wireshark 3.6)
+    runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
+    steps:
+      - name: Install dependencies
         run: |
-          cmake -S libecho -B libecho/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
-          cmake --build libecho/build --config Release
-          ctest --test-dir libecho/build --output-on-failure
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          # Official ubuntu:22.04 images only enable "main"; wireshark is in universe.
+          apt-get install -y --no-install-recommends ca-certificates software-properties-common
+          add-apt-repository -y universe
+          apt-get update
+          echo "wireshark-common wireshark-common/install-setuid boolean false" | debconf-set-selections
+          apt-get install -y --no-install-recommends \
+            git \
+            cmake protobuf-compiler libprotobuf-dev libprotoc-dev \
+            wireshark-dev tshark python3 lua5.3 pkg-config g++ gcc binutils
 
-      - name: Prepare Test PCAP & Configuration
-        run: |
-          mkdir -p run_test
-          cp libecho/test/test.proto run_test/
-          cp libecho/test/config.xml run_test/
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-          python3 - << 'EOF'
-          import struct, socket
-
-          def checksum(data):
-              if len(data) % 2:
-                  data += b"\x00"
-              s = sum(struct.unpack("!%dH" % (len(data) // 2), data))
-              while s >> 16:
-                  s = (s & 0xffff) + (s >> 16)
-              return ~s & 0xffff
-
-          def make_ip_tcp(src_ip, dst_ip, src_port, dst_port, payload):
-              total_len = 20 + 20 + len(payload)
-              ip_src = socket.inet_aton(src_ip)
-              ip_dst = socket.inet_aton(dst_ip)
-              ip_hdr_no_cksum = struct.pack("!BBHHHBBH4s4s", 0x45, 0, total_len, 54321, 0x4000, 64, socket.IPPROTO_TCP, 0, ip_src, ip_dst)
-              ip_hdr = struct.pack("!BBHHHBBH4s4s", 0x45, 0, total_len, 54321, 0x4000, 64, socket.IPPROTO_TCP, checksum(ip_hdr_no_cksum), ip_src, ip_dst)
-
-              tcp_hdr_no_cksum = struct.pack("!HHIIHHHH", src_port, dst_port, 1000, 0, 0x5018, 8192, 0, 0)
-              pseudo_hdr = struct.pack("!4s4sBBH", ip_src, ip_dst, 0, socket.IPPROTO_TCP, 20 + len(payload))
-              tcp_hdr = struct.pack("!HHIIHHHH", src_port, dst_port, 1000, 0, 0x5018, 8192, checksum(pseudo_hdr + tcp_hdr_no_cksum + payload), 0)
-              return ip_hdr + tcp_hdr + payload
-
-          pb_body = bytes([
-              0x0a, 0x05, 0x61, 0x6c, 0x69, 0x63, 0x65,
-              0x12, 0x09, 0x73, 0x65, 0x63, 0x72, 0x65, 0x74, 0x31, 0x32, 0x33,
-              0x18, 0x2a
-          ])
-          app_payload = struct.pack("!IH", 2 + len(pb_body), 1001) + pb_body
-          ip_pkt = make_ip_tcp("192.168.1.10", "192.168.1.20", 50000, 12345, app_payload)
-
-          gh = struct.pack("=IHHiIII", 0xa1b2c3d4, 2, 4, 0, 0, 65535, 1)
-          eth = b"\x00\x11\x22\x33\x44\x55\x66\x77\x88\x99\xaa\xbb\x08\x00" + ip_pkt
-          ph = struct.pack("=IIII", 1700000000, 0, len(eth), len(eth))
-
-          with open("run_test/test.pcap", "wb") as f:
-              f.write(gh + ph + eth)
-          EOF
-
-      - name: "E2E Test: C/C++ Binary Plugin"
-        run: |
-          set -euxo pipefail
-          mkdir -p build_evil
-          WS_CFLAGS=$(pkg-config --cflags wireshark)
-          WS_VER=$(pkg-config --modversion wireshark | cut -d. -f1,2)
-          echo "Wireshark $WS_VER  uid=$(id -u) user=$(id -un) home=$HOME"
-          echo "CFLAGS: $WS_CFLAGS"
-
-          # Compile plugin sources as C (keeps plugin_* exports visible).
-          # Link with g++ for libecho; link libwireshark/libwsutil so
-          # g_module_open has no unresolved Wireshark relocations.
-          COMMON_FLAGS="-fPIC -Wall -DPLUGIN_VERSION=\"1.0.0\" -DHAVE_PLUGINS=1 $WS_CFLAGS -Ievil -Ilibecho/libecho"
-          gcc -c $COMMON_FLAGS evil/packet-evil.c -o build_evil/packet-evil.o
-          gcc -c $COMMON_FLAGS evil/plugin.c -o build_evil/plugin.o
-          g++ -shared -fPIC \
-            -Wl,--no-as-needed \
-            build_evil/packet-evil.o build_evil/plugin.o \
-            libecho/build/libecho.a \
-            -lwireshark -lwsutil -lprotobuf -lstdc++ \
-            -o build_evil/evil.so
-
-          echo "=== Exported plugin symbols ==="
-          nm -D --defined-only build_evil/evil.so | grep -E 'plugin_(version|want_|register|describe)'
-          echo "=== NEEDED ==="
-          objdump -p build_evil/evil.so | awk '/NEEDED/{print}'
-
-          GLOB_PLUGINS=$(tshark -G folders | awk -F'\t' '/^Global Plugins:/{print $2; exit}')
-          echo "Global Plugins: $GLOB_PLUGINS"
-
-          # ubuntu-26.04 runner does not scan personal plugin dirs (confirmed
-          # by copying gryphon.so there). Install into the global epan dir.
-          DEST="${GLOB_PLUGINS}/epan"
-          sudo mkdir -p "$DEST"
-          sudo cp -f build_evil/evil.so "$DEST/"
-          sudo chmod 755 "$DEST/evil.so"
-
-          # Stage inputs under /tmp so tshark can always read them (workspace
-          # paths have shown EACCES on this image) and so libecho finds
-          # config.xml/test.proto via cwd-relative lookup in ini_msg().
-          E2E_DIR=/tmp/ws_evil_e2e
-          rm -rf "$E2E_DIR"
-          mkdir -p "$E2E_DIR"
-          cp -f run_test/test.pcap run_test/config.xml run_test/test.proto "$E2E_DIR/"
-          chmod -R a+rX "$E2E_DIR"
-          ls -la "$E2E_DIR"
-
-          echo "=== tshark -G plugins ==="
-          tshark -G plugins 2>/tmp/ws-plugins.err | tee /tmp/ws-plugins.txt
-          if [[ -s /tmp/ws-plugins.err ]]; then
-            echo "tshark stderr:" >&2
-            cat /tmp/ws-plugins.err >&2
-          fi
-          grep -F evil.so /tmp/ws-plugins.txt
-
-          cd "$E2E_DIR"
-          output=$(tshark -r "$E2E_DIR/test.pcap" -Y 'myname.packetname == "testpkg.LoginRequest"' -T fields -e myname.packetid -e myname.packetname 2>/tmp/ws-e2e.err)
-          e2e_rc=$?
-          if [[ -s /tmp/ws-e2e.err ]]; then
-            echo "e2e stderr:" >&2
-            cat /tmp/ws-e2e.err >&2
-          fi
-          echo "e2e rc=$e2e_rc"
-          echo "C++ Plugin Output: $output"
-          echo "$output" | grep -F "testpkg.LoginRequest"
-
-          sudo rm -f "$DEST/evil.so"
-          rm -rf "$E2E_DIR"
-
-      - name: "E2E Test: Lua Script Plugin"
-        run: |
-          set -euxo pipefail
-          E2E_DIR=/tmp/ws_evil_e2e_lua
-          rm -rf "$E2E_DIR"
-          mkdir -p "$E2E_DIR"
-          cp -f run_test/test.pcap run_test/config.xml run_test/test.proto "$E2E_DIR/"
-          cp -f lua/packet-evil.lua "$E2E_DIR/"
-          chmod -R a+rX "$E2E_DIR"
-          cd "$E2E_DIR"
-          output=$(tshark -X lua_script:"$E2E_DIR/packet-evil.lua" -r "$E2E_DIR/test.pcap" -Y 'myname.packetname == "testpkg.LoginRequest"' -T fields -e myname.packetid -e myname.packetname)
-          echo "Lua Plugin Output: $output"
-          echo "$output" | grep "testpkg.LoginRequest"
-          echo "All E2E Tests (C++ and Lua) PASSED!"
-          rm -rf "$E2E_DIR"
+      - name: Lua tests, libecho, E2E, Lua vs C++ comparison
+        run: bash test/run_linux_ci.sh
 
   test-windows:
     name: Build & Test (Windows)

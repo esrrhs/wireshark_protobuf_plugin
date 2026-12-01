@@ -8,9 +8,17 @@
 
 #include "config.h"
 
-#include <wireshark.h>
+#ifdef __has_include
+#  if __has_include(<wireshark.h>)
+#    include <wireshark.h>
+#  endif
+#endif
+
 #include <glib.h>
 #include <stdio.h>
+#include <string.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include <time.h>
 
 #include <epan/packet.h>
@@ -34,6 +42,7 @@ static int hf_evil_hdr_msg_datasize  = -1;
 static int hf_evil_hdr_msg_packetid  = -1;
 static int hf_evil_hdr_msg_packetname = -1;
 static int hf_evil_hdr_msg_body      = -1;
+static int hf_evil_config_status     = -1;
 
 /* Subtree handles */
 static int ett_evil = -1;
@@ -41,6 +50,12 @@ static int ett_evil = -1;
 /* Expert info */
 static expert_field ei_evil_invalid_len = EI_INIT;
 static expert_field ei_evil_truncated   = EI_INIT;
+static expert_field ei_evil_unknown_id  = EI_INIT;
+static expert_field ei_evil_config      = EI_INIT;
+
+/* Preferences: 0 / empty means "use config.xml". */
+static const char *pref_config_path = NULL;
+static unsigned    pref_tcp_port    = 0;
 
 
 /* -----------------------------------------------------------------------
@@ -164,6 +179,18 @@ dissect_evil_message(tvbuff_t *tvb, packet_info *pinfo,
     ti        = proto_tree_add_item(tree, proto_evil, tvb, 0, -1, ENC_NA);
     evil_tree = proto_item_add_subtree(ti, ett_evil);
 
+    /* Surface config / proto load problems in the packet tree, not just stderr. */
+    if (get_config_status() != ECHO_CFG_OK) {
+        const char *st = get_config_status_text();
+        proto_item *ci;
+
+        if (!st || st[0] == '\0')
+            st = "configuration error";
+        ci = proto_tree_add_string(evil_tree, hf_evil_config_status, tvb, 0, 0, st);
+        proto_item_set_generated(ci);
+        expert_add_info_format(pinfo, ci, &ei_evil_config, "%s", st);
+    }
+
     /* Not even a complete length field: nothing more we can do. */
     if (captured_len < EVIL_LEN_FIELD_SIZE) {
         col_set_str(pinfo->cinfo, COL_INFO, "Truncated header");
@@ -204,8 +231,19 @@ dissect_evil_message(tvbuff_t *tvb, packet_info *pinfo,
 
     proto_tree_add_uint(evil_tree, hf_evil_hdr_msg_packetid,
                         tvb, offset, 2, packid);
-    proto_tree_add_string(evil_tree, hf_evil_hdr_msg_packetname,
-                          tvb, offset, 2, msg_name);
+    {
+        proto_item *pi_name;
+
+        pi_name = proto_tree_add_string(evil_tree, hf_evil_hdr_msg_packetname,
+                                        tvb, offset, 2, msg_name);
+        /* Only flag unknown IDs when the mapping table actually loaded. */
+        if (get_config_status() == ECHO_CFG_OK &&
+            msg_name && strcmp(msg_name, "unknown") == 0) {
+            expert_add_info_format(pinfo, pi_name, &ei_evil_unknown_id,
+                                   "Unknown packet ID %u (no mapping in config.xml)",
+                                   packid);
+        }
+    }
 
     col_add_fstr(pinfo->cinfo, COL_INFO, "PacketId=%u (%s)", packid, msg_name);
     offset += 2;
@@ -278,6 +316,11 @@ proto_register_evil(void)
             FT_STRING, BASE_NONE, NULL, 0,
             "Decoded Protobuf body (one field per row)", HFILL }
         },
+        { &hf_evil_config_status,
+          { "Config Status", "myname.config_status",
+            FT_STRING, BASE_NONE, NULL, 0,
+            "Result of loading config.xml and the protobuf definition", HFILL }
+        },
     };
 
     static int *ett[] = {
@@ -292,6 +335,14 @@ proto_register_evil(void)
         { &ei_evil_truncated,
           { "myname.truncated", PI_MALFORMED, PI_WARN,
             "Truncated message", EXPFILL }
+        },
+        { &ei_evil_unknown_id,
+          { "myname.unknown_id", PI_PROTOCOL, PI_WARN,
+            "Unknown packet ID", EXPFILL }
+        },
+        { &ei_evil_config,
+          { "myname.config_error", PI_PROTOCOL, PI_ERROR,
+            "Configuration error", EXPFILL }
         },
     };
 
@@ -310,8 +361,23 @@ proto_register_evil(void)
     expert_evil = expert_register_protocol(proto_evil);
     expert_register_field_array(expert_evil, ei, array_length(ei));
 
-    /* Register preferences so the port can be changed at runtime */
-    prefs_register_protocol(proto_evil, proto_reg_handoff_evil);
+    /* Preferences: config path and an optional TCP port override.
+     * A port of 0 (the default) keeps the historical behaviour of using
+     * the port from config.xml. */
+    {
+        module_t *evil_module;
+
+        evil_module = prefs_register_protocol(proto_evil, proto_reg_handoff_evil);
+        prefs_register_filename_preference(evil_module, "config_path",
+            "config.xml path",
+            "Path to config.xml. Leave empty to search the current working "
+            "directory and common build output directories.",
+            &pref_config_path, false);
+        prefs_register_uint_preference(evil_module, "tcp.port",
+            "TCP port",
+            "TCP port to dissect. 0 means use the port from config.xml.",
+            10, &pref_tcp_port);
+    }
 
     MYLOG("proto_register_evil done, proto_evil=%d", proto_evil);
 }
@@ -329,8 +395,13 @@ proto_reg_handoff_evil(void)
 
     MYLOG("proto_reg_handoff_evil start");
 
+    set_config_path(pref_config_path);
     ini_msg();
-    port = get_port();
+
+    if (pref_tcp_port > 0)
+        port = (int)pref_tcp_port;
+    else
+        port = get_port();
 
     if (evil_handle == NULL) {
         evil_handle = create_dissector_handle(dissect_evil, proto_evil);
@@ -338,10 +409,17 @@ proto_reg_handoff_evil(void)
 
     if (last_port != 0) {
         dissector_delete_uint("tcp.port", last_port, evil_handle);
+        last_port = 0;
     }
 
-    dissector_add_uint("tcp.port", (uint32_t)port, evil_handle);
-    last_port = (unsigned)port;
+    /* Port 0 is not a valid TCP port; skip registration so a missing
+     * config does not silently bind port 0.  Set the TCP port preference
+     * to still dissect (and show the config error) in that situation. */
+    if (port > 0) {
+        dissector_add_uint("tcp.port", (uint32_t)port, evil_handle);
+        last_port = (unsigned)port;
+    }
 
-    MYLOG("proto_reg_handoff_evil done, port=%d", port);
+    MYLOG("proto_reg_handoff_evil done, port=%d config_status=%d",
+          port, get_config_status());
 }

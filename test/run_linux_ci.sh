@@ -152,6 +152,9 @@ echo "=== E2E: Lua plugin happy path ==="
   echo "$output" | grep -F "testpkg.LoginRequest"
 )
 
+echo "=== E2E: Lua vs C++ comparison self-test ==="
+python3 test/compare_lua_cpp.py --self-test
+
 echo "=== E2E: Lua vs C++ same-pcap comparison ==="
 # $SUDO is empty when running as root (container) and "sudo" otherwise.
 python3 test/compare_lua_cpp.py \

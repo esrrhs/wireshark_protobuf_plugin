@@ -76,13 +76,12 @@ def tshark_verbose(tshark, extra_args, pcap, cwd):
 
 
 def format_rows(rows):
+    # Join by FIELDS keys.  Do not use str.format(**row) with dotted names
+    # such as "frame.number": format() treats the part before the dot as the
+    # field name, which raised KeyError: 'frame' in CI.
     lines = []
     for row in rows:
-        lines.append(
-            "{frame.number}\t{myname.datasize}\t{myname.packetid}\t{myname.packetname}".format(
-                **row
-            )
-        )
+        lines.append("\t".join(row.get(name, "") for name in FIELDS))
     return "\n".join(lines)
 
 
@@ -214,7 +213,42 @@ def run_case(name, tshark, pcap, lua_args, cpp_args, cwd, expect_name, expect_id
     return lua_rows, cpp_rows, lua_v_proc.stdout, cpp_v_proc.stdout, lua_v_proc.stderr, cpp_v_proc.stderr
 
 
+def self_test() -> int:
+    """Pure-Python checks for parse/format (no tshark required)."""
+    sample = "1\t12\t1001\ttestpkg.LoginRequest\n"
+    rows = parse_field_lines(sample)
+    expected = {
+        "frame.number": "1",
+        "myname.datasize": "12",
+        "myname.packetid": "1001",
+        "myname.packetname": "testpkg.LoginRequest",
+    }
+    if rows != [expected]:
+        print("[FAIL] parse_field_lines: got %r" % rows, file=sys.stderr)
+        return 1
+    formatted = format_rows(rows)
+    if formatted != "1\t12\t1001\ttestpkg.LoginRequest":
+        print("[FAIL] format_rows: got %r" % formatted, file=sys.stderr)
+        return 1
+    compare_header_rows("self", rows, [dict(expected)])
+    try:
+        compare_header_rows(
+            "self", rows, [dict(expected, **{"myname.packetid": "0"})]
+        )
+    except CompareError:
+        pass
+    else:
+        print("[FAIL] compare_header_rows did not detect a field mismatch", file=sys.stderr)
+        return 1
+    print("[PASS] compare_lua_cpp self-test")
+    return 0
+
+
 def main(argv=None) -> int:
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--self-test" in argv:
+        return self_test()
+
     parser = argparse.ArgumentParser(
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,

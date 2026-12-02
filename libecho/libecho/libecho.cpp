@@ -63,8 +63,8 @@ class EchoErrorCollector : public MultiFileErrorCollector
 public:
     std::string text;
 
-    void AddError(const std::string &filename, int line, int column,
-                  const std::string &message) override
+    void RecordImportError(const std::string &filename, int line, int column,
+                           const std::string &message)
     {
         if (!text.empty())
             text += "; ";
@@ -77,6 +77,35 @@ public:
         text += message;
     }
 
+    /*
+     * RecordError/RecordWarning were added in C++ protobuf 4.22.0
+     * (GOOGLE_PROTOBUF_VERSION 4022000).  AddError/AddWarning were removed
+     * in 5.26.0.  Windows vcpkg currently ships 36.x (7036xxx), which only
+     * has the Record* API; Ubuntu's 3.12/3.21 packages still use Add*.
+     */
+#if defined(GOOGLE_PROTOBUF_VERSION) && GOOGLE_PROTOBUF_VERSION >= 4022000
+    void RecordError(absl::string_view filename, int line, int column,
+                     absl::string_view message) override
+    {
+        RecordImportError(std::string(filename), line, column,
+                          std::string(message));
+    }
+
+    void RecordWarning(absl::string_view filename, int line, int column,
+                       absl::string_view message) override
+    {
+        (void)filename;
+        (void)line;
+        (void)column;
+        (void)message;
+    }
+#else
+    void AddError(const std::string &filename, int line, int column,
+                  const std::string &message) override
+    {
+        RecordImportError(filename, line, column, message);
+    }
+
     void AddWarning(const std::string &filename, int line, int column,
                     const std::string &message) override
     {
@@ -85,6 +114,7 @@ public:
         (void)column;
         (void)message;
     }
+#endif
 };
 
 /* -----------------------------------------------------------------------

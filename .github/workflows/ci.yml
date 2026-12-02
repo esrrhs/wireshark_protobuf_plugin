@@ -44,10 +44,15 @@ jobs:
           add-apt-repository -y universe
           apt-get update
           echo "wireshark-common wireshark-common/install-setuid boolean false" | debconf-set-selections
+          # ubuntu:22.04 is minimal.  g++/gcc with --no-install-recommends
+          # do not pull in make, and cmake's Unix Makefiles generator needs it
+          # (otherwise CMAKE_MAKE_PROGRAM is unset and the compiler is never
+          # detected).  build-essential provides make, g++, gcc, and libc-dev.
           apt-get install -y --no-install-recommends \
             git \
+            build-essential \
             cmake protobuf-compiler libprotobuf-dev libprotoc-dev \
-            wireshark-dev tshark python3 lua5.3 pkg-config g++ gcc binutils
+            wireshark-dev tshark python3 lua5.3 pkg-config binutils
 
       - name: Checkout code
         uses: actions/checkout@v4

@@ -18,6 +18,11 @@ Documented differences (asserted, not treated as failures):
 The test fails if the shared header fields diverge, if the happy-path
 C++ body is missing the expected LoginRequest values, or if an unknown
 packet-id is not reported as "unknown" on both sides.
+
+Also compares TCP reassembly cases on the same stream (continuous seq):
+split PDU across two segments, two PDUs in one segment (sticky), and an
+illegal length field.  Both dissectors must agree on the shared headers
+and surface invalid-length on the bad-length pcap.
 """
 
 from __future__ import annotations
@@ -254,7 +259,11 @@ def main(argv=None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--tshark", default=shutil.which("tshark") or "tshark")
-    parser.add_argument("--pcap-dir", required=True, help="directory with test.pcap and unknown_id.pcap")
+    parser.add_argument(
+        "--pcap-dir",
+        required=True,
+        help="directory with test.pcap, unknown_id.pcap, split.pcap, sticky.pcap, bad_length.pcap",
+    )
     parser.add_argument("--lua-script", required=True, help="path to packet-evil.lua")
     parser.add_argument(
         "--config-dir",
@@ -285,20 +294,25 @@ def main(argv=None) -> int:
     lua_script = os.path.abspath(args.lua_script)
     happy = os.path.join(pcap_dir, "test.pcap")
     unknown = os.path.join(pcap_dir, "unknown_id.pcap")
+    split = os.path.join(pcap_dir, "split.pcap")
+    sticky = os.path.join(pcap_dir, "sticky.pcap")
+    bad_length = os.path.join(pcap_dir, "bad_length.pcap")
     config_xml = os.path.join(config_dir, "config.xml")
 
-    for path in (happy, unknown, lua_script, config_xml):
+    for path in (happy, unknown, split, sticky, bad_length, lua_script, config_xml):
         if not os.path.isfile(path):
             print("missing required file:", path, file=sys.stderr)
             return 2
 
+    # Both plugins now share myname.tcp.port (default 0 = config.xml).
+    # Lua still accepts legacy myname.port; CI uses the unified name.
     lua_base = [
         "-X",
         "lua_script:" + lua_script,
         "-o",
         "myname.config_path:" + config_xml,
         "-o",
-        "myname.port:" + args.port,
+        "myname.tcp.port:" + args.port,
     ]
     cpp_base = [
         "-o",
@@ -306,9 +320,6 @@ def main(argv=None) -> int:
         "-o",
         "myname.tcp.port:" + args.port,
     ]
-
-    # Lua pref key is the Proto.prefs field name: "port" (not "tcp.port").
-    # C++ pref key is "tcp.port".  Both also accept the config file port.
 
     try:
         case_kw = dict(install_cpp=args.install_cpp, uninstall_cpp=args.uninstall_cpp)
@@ -348,6 +359,139 @@ def main(argv=None) -> int:
                 )
         print("[PASS] unknown_id: both sides report packetname=unknown with expert info")
 
+        def non_empty_name_rows(rows):
+            return [r for r in rows if (r.get("myname.packetname") or "").strip()]
+
+        def run_framing_case(name, pcap, require_invalid_length=False, expect_pdu_count=1):
+            print("=== case: %s ===" % name)
+
+            def _cpp():
+                return (
+                    tshark_fields(args.tshark, cpp_base, pcap, FIELDS, config_dir),
+                    tshark_verbose(args.tshark, cpp_base, pcap, config_dir),
+                )
+
+            if args.install_cpp or args.uninstall_cpp:
+                cpp_f, cpp_v_proc = with_cpp_plugin(
+                    args.install_cpp, args.uninstall_cpp, _cpp
+                )
+            else:
+                cpp_f, cpp_v_proc = _cpp()
+            lua_f = tshark_fields(args.tshark, lua_base, pcap, FIELDS, config_dir)
+            lua_v_proc = tshark_verbose(args.tshark, lua_base, pcap, config_dir)
+            if lua_f.returncode != 0:
+                raise CompareError(
+                    "%s: lua tshark failed (rc=%d)\n%s\n%s"
+                    % (name, lua_f.returncode, lua_f.stdout, lua_f.stderr)
+                )
+            if cpp_f.returncode != 0:
+                raise CompareError(
+                    "%s: cpp tshark failed (rc=%d)\n%s\n%s"
+                    % (name, cpp_f.returncode, cpp_f.stdout, cpp_f.stderr)
+                )
+            lua_rows = parse_field_lines(lua_f.stdout)
+            cpp_rows = parse_field_lines(cpp_f.stdout)
+            print("Lua fields:\n%s" % (format_rows(lua_rows) or "(empty)"))
+            print("C++ fields:\n%s" % (format_rows(cpp_rows) or "(empty)"))
+            if lua_f.stderr.strip():
+                print("Lua stderr:\n%s" % lua_f.stderr.strip())
+            if cpp_f.stderr.strip():
+                print("C++ stderr:\n%s" % cpp_f.stderr.strip())
+
+            if require_invalid_length:
+                # Both sides should expose datasize and invalid-length expert;
+                # packetname/packetid stay empty (no body parse).
+                if len(lua_rows) != len(cpp_rows) or not lua_rows:
+                    raise CompareError(
+                        "%s: packet count differs or empty: lua=%d cpp=%d"
+                        % (name, len(lua_rows), len(cpp_rows))
+                    )
+                for i, (lua, cpp) in enumerate(zip(lua_rows, cpp_rows)):
+                    if lua.get("myname.datasize") != cpp.get("myname.datasize"):
+                        raise CompareError(
+                            "%s: datasize differs on packet %s: lua=%r cpp=%r"
+                            % (
+                                name,
+                                lua.get("frame.number", i + 1),
+                                lua.get("myname.datasize"),
+                                cpp.get("myname.datasize"),
+                            )
+                        )
+                for label, verbose in (("Lua", lua_v_proc.stdout), ("C++", cpp_v_proc.stdout)):
+                    ok = (
+                        "invalid_length" in verbose
+                        or "Invalid data size" in verbose
+                        or "data size smaller" in verbose
+                        or "data size exceeds" in verbose
+                    )
+                    if not ok:
+                        raise CompareError(
+                            "%s: %s verbose output missing invalid-length expert\n%s"
+                            % (name, label, verbose)
+                        )
+                print("[PASS] %s: datasize matches; both sides flag invalid length" % name)
+                return
+
+            def count_pdu_names(rows):
+                """tshark -T fields joins multiple PDUs in one frame with commas."""
+                names = []
+                for r in rows:
+                    raw = (r.get("myname.packetname") or "").strip()
+                    if not raw:
+                        continue
+                    names.extend([n for n in raw.split(",") if n])
+                return names
+
+            lua_names = count_pdu_names(lua_rows)
+            cpp_names = count_pdu_names(cpp_rows)
+            if len(lua_names) != expect_pdu_count or len(cpp_names) != expect_pdu_count:
+                raise CompareError(
+                    "%s: expected %d dissected PDU(s), got lua=%d cpp=%d\n  lua: %s\n  cpp: %s"
+                    % (
+                        name,
+                        expect_pdu_count,
+                        len(lua_names),
+                        len(cpp_names),
+                        format_rows(lua_rows),
+                        format_rows(cpp_rows),
+                    )
+                )
+            if lua_names != cpp_names:
+                raise CompareError(
+                    "%s: packetname list differs: lua=%r cpp=%r"
+                    % (name, lua_names, cpp_names)
+                )
+            for n in lua_names:
+                if n != "testpkg.LoginRequest":
+                    raise CompareError(
+                        "%s: expected LoginRequest, got %r" % (name, n)
+                    )
+
+            # Also require matching datasize/packetid field strings on
+            # PDU-bearing rows (comma-joined when sticky).
+            lua_hit = non_empty_name_rows(lua_rows)
+            cpp_hit = non_empty_name_rows(cpp_rows)
+            if len(lua_hit) != len(cpp_hit):
+                raise CompareError(
+                    "%s: PDU-bearing row count differs: lua=%d cpp=%d"
+                    % (name, len(lua_hit), len(cpp_hit))
+                )
+            for i, (lua, cpp) in enumerate(zip(lua_hit, cpp_hit)):
+                for key in ("myname.datasize", "myname.packetid", "myname.packetname"):
+                    if lua.get(key, "") != cpp.get(key, ""):
+                        raise CompareError(
+                            "%s: %s differs on PDU row %d: lua=%r cpp=%r"
+                            % (name, key, i + 1, lua.get(key), cpp.get(key))
+                        )
+            print(
+                "[PASS] %s: Lua and C++ agree on %d reassembled/coalesced PDU(s)"
+                % (name, expect_pdu_count)
+            )
+
+        run_framing_case("split", split, expect_pdu_count=1)
+        run_framing_case("sticky", sticky, expect_pdu_count=2)
+        run_framing_case("bad_length", bad_length, require_invalid_length=True)
+
         if args.bad_config:
             bad = os.path.abspath(args.bad_config)
             if not os.path.isfile(bad):
@@ -358,7 +502,7 @@ def main(argv=None) -> int:
                 "-o",
                 "myname.config_path:" + bad,
                 "-o",
-                "myname.port:" + args.port,
+                "myname.tcp.port:" + args.port,
             ]
             cpp_bad = [
                 "-o",

@@ -30,3 +30,9 @@ evil_myname.log
 
 # macOS
 .DS_Store
+
+# Local / CI scratch
+build_evil/
+build_evil_windows/
+run_test/
+__pycache__/

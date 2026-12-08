@@ -67,21 +67,24 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
+      - name: Install Lua
+        run: choco install lua53 -y
+
       - name: Install Protobuf via vcpkg
         run: |
           vcpkg install protobuf:x64-windows
 
-      - name: Build libecho & Run Tests
+      - name: Configure libecho
         run: |
           cmake -S libecho -B libecho/build `
             -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" `
             -DCMAKE_BUILD_TYPE=Release `
             -DBUILD_TESTS=ON
-          cmake --build libecho/build --config Release
-          Copy-Item libecho/test/config.xml libecho/build/ -Force
-          Copy-Item libecho/test/test.proto libecho/build/ -Force
-          if (Test-Path libecho/build/Release) {
-            Copy-Item libecho/test/config.xml libecho/build/Release/ -Force
-            Copy-Item libecho/test/test.proto libecho/build/Release/ -Force
-          }
-          ctest --test-dir libecho/build -C Release --output-on-failure
+
+      - name: Lua tests, libecho CTest, framing MSVC smoke
+        shell: pwsh
+        run: |
+          # Refresh PATH so choco lua is visible
+          $env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" +
+                       [System.Environment]::GetEnvironmentVariable("Path","User")
+          ./test/run_windows_ci.ps1

@@ -34,6 +34,7 @@ LUA_BIN="$(find_lua)"
 echo "Using Lua interpreter: $LUA_BIN ($("$LUA_BIN" -v 2>&1 | head -n 1))"
 "$LUA_BIN" lua/test_pdu_framing.lua
 "$LUA_BIN" lua/test_config.lua
+"$LUA_BIN" lua/test_port_pref.lua
 
 echo "=== libecho build + CTest ==="
 cmake -S libecho -B libecho/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
@@ -100,6 +101,7 @@ E2E_DIR=/tmp/ws_evil_e2e
 rm -rf "$E2E_DIR"
 mkdir -p "$E2E_DIR"
 cp -f run_test/test.pcap run_test/unknown_id.pcap \
+      run_test/split.pcap run_test/sticky.pcap run_test/bad_length.pcap \
       run_test/config.xml run_test/test.proto run_test/bad_config.xml \
       "$E2E_DIR/"
 cp -f lua/packet-evil.lua "$E2E_DIR/"
@@ -139,7 +141,7 @@ echo "=== E2E: Lua plugin happy path ==="
   cd "$E2E_DIR"
   output="$(tshark -X "lua_script:$E2E_DIR/packet-evil.lua" \
                    -o "myname.config_path:$E2E_DIR/config.xml" \
-                   -o "myname.port:12345" \
+                   -o "myname.tcp.port:12345" \
                    -r "$E2E_DIR/test.pcap" \
                    -Y 'myname.packetname == "testpkg.LoginRequest"' \
                    -T fields -e myname.packetid -e myname.packetname \
@@ -149,6 +151,23 @@ echo "=== E2E: Lua plugin happy path ==="
     cat /tmp/ws-e2e-lua.err >&2
   fi
   echo "Lua Plugin Output: $output"
+  echo "$output" | grep -F "testpkg.LoginRequest"
+)
+
+echo "=== E2E: Lua TCP split reassembly smoke ==="
+(
+  cd "$E2E_DIR"
+  output="$(tshark -X "lua_script:$E2E_DIR/packet-evil.lua" \
+                   -o "myname.config_path:$E2E_DIR/config.xml" \
+                   -o "myname.tcp.port:12345" \
+                   -r "$E2E_DIR/split.pcap" \
+                   -T fields -e myname.packetname \
+                   2>/tmp/ws-e2e-lua-split.err || true)"
+  if [[ -s /tmp/ws-e2e-lua-split.err ]]; then
+    echo "e2e lua split stderr:" >&2
+    cat /tmp/ws-e2e-lua-split.err >&2
+  fi
+  echo "Lua split Output: $output"
   echo "$output" | grep -F "testpkg.LoginRequest"
 )
 

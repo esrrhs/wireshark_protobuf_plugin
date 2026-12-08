@@ -7,10 +7,12 @@
 --   1. TCP Desegmentation / Reassembly (handles fragmentation and sticky packets)
 --   2. Dissects 4-byte Data Size + 2-byte Packet ID header
 --   3. Delegates Protobuf payload to Wireshark built-in Protobuf dissector
---   4. Configurable TCP port, config.xml path, and Packet ID -> Message mapping
+--   4. Configurable TCP port (myname.tcp.port, legacy myname.port), config.xml path,
+--      and Packet ID -> Message mapping
 --   5. Reloads config.xml on Lua script reload (Ctrl+Shift+L)
 --   6. Rejects invalid / overflowing length fields without unbounded reassembly
 --   7. Expert infos for invalid length, truncation, unknown IDs, and config errors
+--   8. Best-effort auto-register of the .proto directory into Protobuf Search Paths
 --
 -- SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -180,8 +182,19 @@ local f_config_status = ProtoField.string("myname.config_status", "Config Status
 evil_proto.fields = { f_datasize, f_packetid, f_packetname, f_config_status }
 
 -- Preferences
-local default_port = 12345
-evil_proto.prefs.port = Pref.uint("TCP Port", default_port, "TCP port to dissect. When this is still the default, a port from config.xml is used if present.")
+-- Primary port pref matches the C++ plugin: myname.tcp.port, default 0 = use config.xml.
+-- Legacy myname.port is kept so older preference files and -o myname.port:N still work.
+local default_port = 0
+evil_proto.prefs["tcp.port"] = Pref.uint(
+    "TCP Port",
+    default_port,
+    "TCP port to dissect. 0 means use the port from config.xml (same as the C++ plugin)."
+)
+evil_proto.prefs.port = Pref.uint(
+    "Legacy TCP Port (myname.port)",
+    default_port,
+    "Deprecated alias for TCP Port. Used only when myname.tcp.port is 0. Prefer myname.tcp.port."
+)
 evil_proto.prefs.config_path = Pref.string("Config file", "", "Path to config.xml. Empty: search the working directory, this script's directory, and the Wireshark plugin directories.")
 
 -- Expert infos (ProtoExpert on 2.6+; older-style add_expert_info is the fallback)
@@ -210,9 +223,11 @@ local config_state = {
     path          = nil,
     port          = nil,
     proto         = nil,
+    proto_path    = nil,
+    proto_dir     = nil,
+    proto_search  = nil, -- result of auto-register attempt
     proto_missing = false,
 }
-local last_config_port = nil
 
 local function file_exists(path)
     if not path or path == "" then return false end
@@ -268,11 +283,10 @@ local function resolve_proto_path(proto_name, config_path)
     if not proto_name or proto_name == "" then
         return nil
     end
-    -- Absolute or already-qualified path
-    if file_exists(proto_name) then
-        return proto_name
-    end
-    local dirs = { "./" }
+    -- Prefer directories next to config.xml / the script over a bare
+    -- cwd-relative hit, so ensure_protobuf_search_path registers a
+    -- stable directory (not ".") into protobuf_search_paths.
+    local dirs = {}
     if config_path then
         local dir = config_path:match("^(.*[/\\])")
         if dir then
@@ -291,13 +305,128 @@ local function resolve_proto_path(proto_name, config_path)
             dirs[#dirs + 1] = USER_DIR .. "/plugins/"
         end
     end)
+    dirs[#dirs + 1] = "./"
     for _, d in ipairs(dirs) do
         local candidate = d .. proto_name
         if file_exists(candidate) then
             return candidate
         end
     end
+    -- Absolute or already-qualified path last
+    if file_exists(proto_name) then
+        return proto_name
+    end
     return nil
+end
+
+-- Wireshark has no Lua API to mutate the live "Protobuf Search Paths" UAT.
+-- Closest approach: resolve the .proto directory from config.xml and append
+-- it to the personal-profile protobuf_search_paths UAT file when Dir is
+-- available.  apply_preferences() is deliberately not called: it would
+-- persist this run's preference overrides into the user's preferences.
+-- The appended row reliably helps the *next* Wireshark/tshark session;
+-- the same session may still
+-- show UNKNOWN field names because the UAT is read before Lua init.
+-- set_preference cannot set UAT rows (returns nil).  If Dir/write fails,
+-- the header still dissects; for immediate field names use Preferences →
+-- Protobuf or tshark -o 'uat:protobuf_search_paths:"DIR","TRUE"'.
+local function ensure_protobuf_search_path(proto_dir)
+    if not proto_dir or proto_dir == "" then
+        return "skipped"
+    end
+    local dir = proto_dir:gsub("[/\\]+$", "")
+    if dir == "" or dir == "." then
+        return "skipped"
+    end
+
+    local uat_path = nil
+    local ok_dir = pcall(function()
+        if Dir and Dir.personal_config_path then
+            uat_path = Dir.personal_config_path("protobuf_search_paths")
+        end
+    end)
+    if not ok_dir or not uat_path or uat_path == "" then
+        return "api_unavailable"
+    end
+
+    local existing = ""
+    local rf = io.open(uat_path, "r")
+    if rf then
+        existing = rf:read("*a") or ""
+        rf:close()
+    end
+
+    -- Rows are separated by \n, \r\n or a lone \r (old Mac).  Split on any
+    -- of them so an existing row is recognised regardless of line endings.
+    local already = false
+    local normalized = existing:gsub("\r\n", "\n"):gsub("\r", "\n")
+    for row in (normalized .. "\n"):gmatch("(.-)\n") do
+        local path_field = row:match('^%s*"(.-)"') or row:match("^%s*([^,]+)")
+        if path_field then
+            path_field = path_field:gsub("[/\\]+$", "")
+            if path_field == dir then
+                already = true
+                break
+            end
+        end
+    end
+    if already then
+        return "already_present"
+    end
+
+    -- Create the personal configuration directory and any missing parents
+    -- (a fresh profile may not have ~/.config or ~/.config/wireshark yet).
+    -- Dir.make only creates one level, so create each level top-down.
+    pcall(function()
+        if Dir and Dir.make then
+            local parent = uat_path:match("^(.*)[/\\][^/\\]+$")
+            if parent and parent ~= "" then
+                local prefix = ""
+                local rest = parent
+                if rest:sub(1, 1) == "/" then
+                    prefix = "/"
+                    rest = rest:sub(2)
+                end
+                for part in rest:gmatch("[^/\\]+") do
+                    prefix = (prefix == "" or prefix == "/") and (prefix .. part)
+                        or (prefix .. "/" .. part)
+                    Dir.make(prefix)
+                end
+            end
+        end
+    end)
+
+    local wf = io.open(uat_path, "a")
+    if not wf then
+        return "write_failed"
+    end
+    -- If the existing file does not end with a newline, start a new line so
+    -- the appended row is not glued onto the previous row.
+    local prefix = ""
+    -- Only a trailing LF terminates the last row for our purposes.  A lone
+    -- trailing CR still gets an LF after it, so the new row starts on its
+    -- own line for readers that split on LF.
+    if existing ~= "" and existing:sub(-1) ~= "\n" then
+        prefix = "\n"
+    end
+    wf:write(prefix .. string.format('"%s","TRUE"\n', dir))
+    wf:close()
+
+    -- Do NOT call apply_preferences(): it writes the whole in-memory
+    -- preference set (including this run's -o overrides) to the user's
+    -- preferences file, and it does not make the Protobuf dissector pick up
+    -- the new search path in the current session anyway.  The appended row
+    -- takes effect on the next Wireshark/tshark start.
+    return "registered"
+end
+
+local function dirname_of(path)
+    if not path then return nil end
+    local dir = path:match("^(.*[/\\])")
+    if dir and dir ~= "" then
+        return dir
+    end
+    return "./"
 end
 
 local function load_config()
@@ -324,6 +453,9 @@ local function load_config()
                 path          = path,
                 port          = nil,
                 proto         = nil,
+                proto_path    = nil,
+                proto_dir     = nil,
+                proto_search  = nil,
                 proto_missing = false,
             }
             msg_map = evil_config.mappings_for(nil, config_state.status)
@@ -345,6 +477,9 @@ local function load_config()
                 path          = nil,
                 port          = nil,
                 proto         = nil,
+                proto_path    = nil,
+                proto_dir     = nil,
+                proto_search  = nil,
                 proto_missing = false,
             }
             msg_map = evil_config.mappings_for(nil, config_state.status)
@@ -360,6 +495,9 @@ local function load_config()
             path          = path,
             port          = nil,
             proto         = nil,
+            proto_path    = nil,
+            proto_dir     = nil,
+            proto_search  = nil,
             proto_missing = false,
         }
         msg_map = evil_config.mappings_for(parsed, config_state.status)
@@ -369,16 +507,39 @@ local function load_config()
     msg_map = evil_config.mappings_for(parsed, "ok")
 
     local proto_missing = false
-    if parsed.proto and not resolve_proto_path(parsed.proto, path) then
-        proto_missing = true
+    local proto_path = nil
+    local proto_dir = nil
+    local proto_search = nil
+    if parsed.proto then
+        proto_path = resolve_proto_path(parsed.proto, path)
+        if not proto_path then
+            proto_missing = true
+        else
+            proto_dir = dirname_of(proto_path)
+            proto_search = ensure_protobuf_search_path(proto_dir)
+        end
+    end
+
+    local err = nil
+    if proto_missing then
+        err = "protobuf definition not found: " .. parsed.proto
+    elseif proto_search == "write_failed" or proto_search == "api_unavailable" then
+        -- Header dissection still works; field names may need a manual
+        -- Protobuf search path.  Keep status ok but record the limitation.
+        err = "protobuf file found at " .. tostring(proto_path)
+            .. " but could not auto-register search path ("
+            .. tostring(proto_search) .. ")"
     end
 
     config_state = {
         status        = proto_missing and "proto_missing" or "ok",
-        error         = proto_missing and ("protobuf definition not found: " .. parsed.proto) or nil,
+        error         = err,
         path          = path,
         port          = parsed.port,
         proto         = parsed.proto,
+        proto_path    = proto_path,
+        proto_dir     = proto_dir,
+        proto_search  = proto_search,
         proto_missing = proto_missing,
     }
 end
@@ -438,7 +599,10 @@ local function mappings_ready()
 end
 
 local function attach_config_feedback(ti)
-    if not ti or config_state.status == "ok" then
+    if not ti then
+        return
+    end
+    if config_state.status == "ok" and not config_state.error then
         return
     end
     local text = config_state.error or config_state.status
@@ -588,27 +752,69 @@ end
 local current_port = nil
 local tcp_table = DissectorTable.get("tcp.port")
 
+-- Port selection policy (pure, no Wireshark API; unit-tested by
+-- lua/test_port_pref.lua).
+--
+-- Preference names:
+--   myname.tcp.port  primary, shared with the C++ plugin, default 0
+--   myname.port      legacy Lua name, default 0 (its old default was 12345)
+--
+-- Order:
+--   1. myname.tcp.port > 0                       -> explicit override
+--   2. legacy myname.port > 0 and != 12345       -> explicit override
+--   3. port from config.xml
+--   4. legacy myname.port == 12345               -> 12345
+--   5. otherwise 0 (register nothing)
+--
+-- Step 2/4 keep the old Lua behaviour: the old code used config.xml's port
+-- whenever myname.port still held its default 12345, so an old preferences
+-- file that saved "myname.port: 12345" must not start overriding config.xml.
+-- A user who really wants 12345 over a different config.xml port can set
+-- myname.tcp.port = 12345.
+local EVIL_LEGACY_DEFAULT_PORT = 12345
+
+local function evil_choose_port(tcp_pref, legacy_pref, config_port)
+    tcp_pref = tcp_pref or 0
+    legacy_pref = legacy_pref or 0
+    if tcp_pref > 0 then
+        return tcp_pref
+    end
+    if legacy_pref > 0 and legacy_pref ~= EVIL_LEGACY_DEFAULT_PORT then
+        return legacy_pref
+    end
+    if config_port and config_port > 0 then
+        return config_port
+    end
+    if legacy_pref == EVIL_LEGACY_DEFAULT_PORT then
+        return legacy_pref
+    end
+    return 0
+end
+
+evil_port_pref = {
+    LEGACY_DEFAULT_PORT = EVIL_LEGACY_DEFAULT_PORT,
+    choose = evil_choose_port,
+}
+
+local function read_port_preference()
+    local tcp_port = default_port
+    local legacy_port = default_port
+    pcall(function()
+        tcp_port = evil_proto.prefs["tcp.port"] or default_port
+    end)
+    pcall(function()
+        legacy_port = evil_proto.prefs.port or default_port
+    end)
+    return tcp_port, legacy_port
+end
+
 function evil_proto.init()
     -- Re-read config.xml on every init: plugin load, preference apply,
     -- and Lua reload (Ctrl+Shift+L).
     load_config()
 
-    local pref_port = default_port
-    pcall(function()
-        pref_port = evil_proto.prefs.port
-    end)
-
-    local use_port = pref_port
-    if config_state.port then
-        -- If the user has not changed the port preference away from the
-        -- compiled default or the last value applied from config.xml,
-        -- honour the port in the file.  Do not write back to prefs, so a
-        -- later init() cannot clobber an explicit user override.
-        if pref_port == default_port or pref_port == last_config_port then
-            use_port = config_state.port
-        end
-        last_config_port = config_state.port
-    end
+    local tcp_pref, legacy_pref = read_port_preference()
+    local use_port = evil_choose_port(tcp_pref, legacy_pref, config_state.port)
 
     if current_port and current_port ~= use_port then
         tcp_table:remove(current_port, evil_proto)

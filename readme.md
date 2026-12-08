@@ -45,7 +45,8 @@ wireshark_protobuf_plugin/
 ├── lua/                    Lua dissector plugin (Zero compilation)
 │   ├── packet-evil.lua       Single-file Lua dissector with TCP desegmentation
 │   ├── test_pdu_framing.lua  Pure-Lua framing tests (no Wireshark required)
-│   └── test_config.lua       Pure-Lua config.xml parser / reload tests
+│   ├── test_config.lua       Pure-Lua config.xml parser / reload tests
+│   └── test_port_pref.lua    Pure-Lua TCP port preference policy tests
 ├── evil/                   Wireshark dissector plugin (C binary)
 │   ├── packet-evil.c       Dissector – main dissection logic
 │   ├── evil_framing.h      PDU length policy (min / max / overflow)
@@ -81,7 +82,7 @@ wireshark_protobuf_plugin/
 ## Solution 1: Lua Plugin (Recommended)
 
 ### Installation
-Copy [`lua/packet-evil.lua`](file:///home/project/wireshark_protobuf_plugin/lua/packet-evil.lua), `config.xml`, and your `.proto` file to your Wireshark Personal Plugins directory:
+Copy [`lua/packet-evil.lua`](lua/packet-evil.lua), `config.xml`, and your `.proto` file to your Wireshark Personal Plugins directory:
 - **Linux**: `~/.local/lib/wireshark/plugins/`
 - **Windows**: `%APPDATA%\Wireshark\plugins\`
 - **macOS**: `~/.config/wireshark/plugins/`
@@ -89,11 +90,10 @@ Copy [`lua/packet-evil.lua`](file:///home/project/wireshark_protobuf_plugin/lua/
 ### Features
 - **Zero compilation**: Works immediately without building `.so` or `.dll`.
 - **Hot reload**: Press `Ctrl + Shift + L` in Wireshark to reload the script **and re-read `config.xml`**. Mappings that disappeared from the file are dropped (no stale IDs).
-- **Preferences**: *TCP Port* and *Config file* (explicit `config.xml` path). An empty config path keeps the historical search (working directory, the script's directory, then the Wireshark plugin directories).
+- **Preferences**: *TCP Port* (`myname.tcp.port`, default `0` = use `config.xml`) and *Config file*. Legacy `myname.port` is still accepted when `tcp.port` is 0. An empty config path keeps the historical search (working directory, the script's directory, then the Wireshark plugin directories).
 - **TCP Stream Reassembly**: Automatically handles TCP segmentation and fragment reassembly.
 - **Visible diagnostics**: expert infos and a `myname.config_status` tree field when `config.xml` is missing or invalid, when the named `.proto` file cannot be found, or when a packet-id has no mapping.
-
-For the Lua plugin to decode protobuf *fields* (not just the 6-byte header), add the directory that contains your `.proto` file to Wireshark's built-in **Protobuf** protocol search path (*Edit → Preferences → Protocols → Protobuf*).
+- **Protobuf search path (best-effort)**: when `config.xml` names a `.proto` that can be resolved on disk, the Lua plugin appends that directory to the personal-profile `protobuf_search_paths` UAT (via `Dir.personal_config_path`). It does **not** call `apply_preferences()`, because that would write this session's preference overrides (for example a command-line `-o myname.tcp.port:...`) into your saved `preferences` file. The appended row reliably helps the **next** Wireshark/tshark session; the same session may still show UNKNOWN protobuf fields because the UAT is read before Lua `init()`. Wireshark has **no** Lua API to mutate the live Protobuf Search Paths table; `set_preference` cannot set UAT rows. If the directory is not writable or `Dir` is missing (very old Wireshark), or you need fields in the current `tshark` run, add the path manually under *Edit → Preferences → Protocols → Protobuf*, or pass `-o 'uat:protobuf_search_paths:"DIR","TRUE"'`.
 
 ---
 
@@ -159,12 +159,27 @@ The `config.xml` layout above is unchanged from earlier releases.
 | Preference | Lua | C/C++ | Meaning |
 |------------|-----|-------|---------|
 | Config file / `config.xml` path | `myname.config_path` | `myname.config_path` | Explicit `config.xml`. Empty: search default locations. |
-| TCP port | `myname.port` (default `12345`) | `myname.tcp.port` (default `0`) | Lua: a still-default port lets `config.xml` supply the port; an explicit value wins. C++: `0` means "use the port from `config.xml`". |
+| TCP port | `myname.tcp.port` (default `0`); legacy `myname.port` (default `0`, old default was `12345`) | `myname.tcp.port` (default `0`) | `0` means use the port from `config.xml`. See the selection order below. |
+
+Port selection order (Lua):
+
+1. `myname.tcp.port` > 0: explicit override, wins over `config.xml`.
+2. Legacy `myname.port` > 0 **and not** `12345`: explicit override, wins over `config.xml`.
+3. The port from `config.xml`.
+4. Legacy `myname.port` = `12345`: used only when `config.xml` has no port.
+5. Otherwise `0`: no TCP port is registered, the same as the C++ plugin.
+
+Compatibility with older Lua releases:
+
+- Older Lua used `12345` as the default of `myname.port`, and used the `config.xml` port whenever `myname.port` still held that default. Step 4 keeps that: an old preferences file that saved `myname.port: 12345` does not override a different port in `config.xml`. If you do want port 12345 to override `config.xml`, set `myname.tcp.port: 12345`.
+- **Behaviour change:** with no `config.xml` and no port preference, older Lua registered port `12345`. Now both plugins default to `0` and register nothing until `config.xml` or a port preference supplies a port. This matches the C++ plugin.
 
 `tshark` examples:
 
 ```bash
-tshark -X lua_script:packet-evil.lua -o myname.config_path:/path/to/config.xml -o myname.port:12345 -r capture.pcap
+tshark -X lua_script:packet-evil.lua -o myname.config_path:/path/to/config.xml -o myname.tcp.port:12345 -r capture.pcap
+# Legacy Lua-only alias; a value other than the old default 12345 overrides config.xml:
+tshark -X lua_script:packet-evil.lua -o myname.config_path:/path/to/config.xml -o myname.port:23456 -r capture.pcap
 tshark -o myname.config_path:/path/to/config.xml -o myname.tcp.port:12345 -r capture.pcap
 ```
 
@@ -202,9 +217,9 @@ Reloading Lua with `Ctrl + Shift + L` (or changing a preference) re-runs configu
 
 Both dissectors register the same filter name (`myname`) and the same header
 fields (`myname.datasize`, `myname.packetid`, `myname.packetname`).  They are
-compared in CI on the same pcap (happy path, unknown packet-id, and a
-deliberately broken `config.xml`).  Two presentation differences are
-**expected and asserted**:
+compared in CI on the same pcaps (happy path, unknown packet-id, TCP split /
+sticky reassembly, illegal length, and a deliberately broken `config.xml`).
+Two presentation differences are **expected and asserted**:
 
 - The C++ plugin decodes the protobuf body with libecho and shows it as
   `myname.body` (TextFormat).  The Lua plugin has no `myname.body` field;
@@ -242,15 +257,16 @@ GitHub Actions ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs:
 
 | Job | Environment | What it runs |
 |-----|-------------|--------------|
-| Build & Test (Ubuntu / Wireshark 4.x) | `ubuntu-latest`, distro `wireshark-dev` / `tshark` | Lua unit tests, libecho CTest, C++ plugin E2E, Lua E2E, same-pcap Lua vs C++ comparison |
+| Build & Test (Ubuntu / Wireshark 4.x) | `ubuntu-latest`, distro `wireshark-dev` / `tshark` | Lua unit tests, libecho CTest, C++ plugin E2E, Lua E2E, split/sticky/bad-length framing, same-pcap Lua vs C++ comparison |
 | Build & Test (Ubuntu 22.04 / Wireshark 3.6) | `ubuntu:22.04` container (Wireshark **3.6.2**) | The same Linux script as above |
-| Build & Test (Windows) | `windows-latest` | libecho unit tests only (no tshark E2E) |
+| Build & Test (Windows) | `windows-latest` | Lua unit tests, libecho CTest, MSVC smoke for `evil_framing.h`. **No** `evil.dll` link and **no** tshark E2E: Windows has no `wireshark-dev` package / import libs comparable to Linux; building the plugin DLL needs a full Wireshark source tree (see Solution 2). |
 
 Locally, after installing Lua, CMake, Protobuf, and (optionally) Wireshark:
 
 ```bash
 lua lua/test_pdu_framing.lua
 lua lua/test_config.lua
+lua lua/test_port_pref.lua
 cmake -S libecho -B libecho/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON
 cmake --build libecho/build
 ctest --test-dir libecho/build --output-on-failure

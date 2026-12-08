@@ -78,16 +78,59 @@ if (-not $Cl -or -not (Test-Path $Cl)) {
   Write-Host "MSVC cl.exe not found; skipping framing smoke compile"
 } else {
   Write-Host "Using compiler: $Cl"
+
+  # cl.exe locates the MSVC and Windows SDK (UCRT) headers and libraries
+  # through the INCLUDE and LIB environment variables, which are only set
+  # by the Visual Studio developer shell (VsDevCmd.bat / vcvars64.bat).
+  # A plain pwsh step on the GitHub runner does not have them, so calling
+  # cl.exe directly fails with "fatal error C1083: Cannot open include
+  # file: 'stdio.h'".  Run the compile and the smoke executable from a
+  # small .cmd wrapper that initializes that environment first.
+  $VsDevCmd = $null
+  $VsDevArgs = ""
+  foreach ($cand in @(
+      @{ Path = (Join-Path $InstallPath "VC\Auxiliary\Build\vcvars64.bat"); Args = "" },
+      @{ Path = (Join-Path $InstallPath "Common7\Tools\VsDevCmd.bat"); Args = " -arch=amd64 -host_arch=amd64" })) {
+    if (Test-Path $cand.Path) {
+      $VsDevCmd = $cand.Path
+      $VsDevArgs = $cand.Args
+      break
+    }
+  }
+  if (-not $VsDevCmd) {
+    throw "Neither vcvars64.bat nor VsDevCmd.bat found under $InstallPath; cannot set up the MSVC INCLUDE/LIB environment"
+  }
+  Write-Host "Using VS developer environment: $VsDevCmd"
+
+  $Wrapper = Join-Path $OutDir "run_framing_smoke.cmd"
+  $WrapperText = @"
+@echo off
+call "$VsDevCmd"$VsDevArgs >nul
+if errorlevel 1 (
+  echo Failed to initialize the Visual Studio developer environment 1>&2
+  exit /b 1
+)
+cd /d "$OutDir"
+"$Cl" /nologo /W3 /Fe:framing_smoke.exe /I"$Root\evil" framing_smoke.c
+if errorlevel 1 exit /b 1
+".\framing_smoke.exe"
+exit /b %ERRORLEVEL%
+"@
+  # cmd.exe wants CRLF line endings in batch files.
+  $WrapperText = ($WrapperText -replace "`r?`n", "`r`n") + "`r`n"
+  [System.IO.File]::WriteAllText($Wrapper, $WrapperText, [System.Text.Encoding]::ASCII)
+
+  # Run the wrapper by bare file name from its own directory so no quoting
+  # of a path (possibly containing spaces) is needed on the cmd.exe line.
   Push-Location $OutDir
   try {
-    & $Cl /nologo /W3 /Fe:framing_smoke.exe /I"$Root\evil" framing_smoke.c
-    if ($LASTEXITCODE -ne 0) { throw "framing_smoke compile failed" }
-    & .\framing_smoke.exe
-    if ($LASTEXITCODE -ne 0) { throw "framing_smoke returned $LASTEXITCODE" }
-    Write-Host "framing_smoke.exe OK"
+    & cmd.exe /d /c run_framing_smoke.cmd
+    $SmokeExit = $LASTEXITCODE
   } finally {
     Pop-Location
   }
+  if ($SmokeExit -ne 0) { throw "framing_smoke compile or run failed (exit code $SmokeExit)" }
+  Write-Host "framing_smoke.exe OK"
 }
 
 Write-Host "=== Attempting standalone evil plugin object compile (best-effort) ==="
